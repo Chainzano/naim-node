@@ -108,8 +108,9 @@ control(base, llama[:2] + [tokenize({"tokens": ["wrong"]}, value=rendered)],
 control(base, [tokenize({}, status=500)], 503, "token_count_unavailable")
 control(base, [tokenize({"count": 5}), ("GET", "/props", "", 200, {})],
         503, "token_count_unavailable")
-control({**base, "max_tokens": 0}, [tokenize({"count": 5, "max_model_len": 1024})],
-        503, "token_count_unavailable")
+# Reject invalid output reservations before sending any prompt upstream.
+for invalid_output in (0, -1):
+    control({**base, "max_tokens": invalid_output}, [], 503, "token_count_unavailable")
 control(base, [tokenize(b"not-json")], 503, "token_count_unavailable")
 control(base, [tokenize({"tokens": [1]}),
               ("POST", "/apply-template", wire(input_messages), 200, {"prompt": ""})],
