@@ -39,14 +39,17 @@ LocalRuntime::LocalRuntime(
       upstream_(std::move(upstream)),
       kv_cache_bytes_provider_(std::move(kv_cache_bytes_provider)),
       inference_server_(
-          "0.0.0.0",
+          config.raw.contains("inference")
+              ? config.raw.at("inference").value("api_listen_host", "0.0.0.0")
+              : "0.0.0.0",
           config.api_port,
           "naim-inference-local",
           config,
           engine_.get(),
           signal_service_,
           dynamic_upstream_,
-          upstream_),
+          upstream_,
+          backend_ == "llama-server"),
       gateway_server_(
           config.gateway_listen_host,
           config.gateway_listen_port,
@@ -55,7 +58,8 @@ LocalRuntime::LocalRuntime(
           engine_.get(),
           signal_service_,
           dynamic_upstream_,
-          upstream_) {}
+          upstream_,
+          backend_ == "llama-server") {}
 
 int LocalRuntime::Run() {
   signal_service_.RegisterHandlers();

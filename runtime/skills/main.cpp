@@ -24,6 +24,7 @@ int GetEnvIntOr(const char* name, int fallback) {
 int main() {
   try {
     naim::skills::SkillsRuntimeConfig config;
+    config.listen_host = GetEnvOr("NAIM_SKILLS_LISTEN_HOST", "0.0.0.0");
     config.plane_name = GetEnvOr("NAIM_PLANE_NAME", "unknown");
     config.instance_name = GetEnvOr("NAIM_INSTANCE_NAME", "skills-unknown");
     config.instance_role = GetEnvOr("NAIM_INSTANCE_ROLE", "skills");

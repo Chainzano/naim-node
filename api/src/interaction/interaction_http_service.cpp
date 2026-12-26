@@ -1,5 +1,6 @@
 #include "naim/api/interaction/interaction_http_service.h"
 #include "naim/control/interaction/interaction_completion_policy_support.h"
+#include "naim/control/interaction/interaction_kv_scope.h"
 #include "naim/control/interaction/interaction_knowledge_context.h"
 #include "naim/control/interaction/interaction_public_response.h"
 #include "naim/control/interaction/interaction_request_payload_support.h"
@@ -101,8 +102,11 @@ naim::controller::PlaneInteractionResolution InteractionHttpService::ResolvePlan
 }
 
 naim::controller::InteractionSessionResult InteractionHttpService::ExecuteSession(
-    const naim::controller::PlaneInteractionResolution& resolution,
+    const naim::controller::PlaneInteractionResolution& plane_resolution,
     const naim::controller::InteractionRequestContext& request_context) const {
+  auto resolution = plane_resolution;
+  resolution.request_kv_scope = BuildInteractionKvScope(
+      resolution.desired_state, request_context.owner_kind, request_context.owner_user_id);
   if (naim::controller::PublicResponseEnabled(resolution) &&
       !naim::controller::ProvidedContextPolicy{}.IsProvidedOnly(
           request_context.payload)) {
@@ -400,11 +404,14 @@ void InteractionHttpService::RunSkillAuthoringJobOn(
   // job time limit.
   const auto job_deadline =
       authoring->deadline.value_or(std::chrono::steady_clock::now() + std::chrono::minutes(10));
+  auto execution_resolution = resolution;
+  execution_resolution.request_kv_scope = BuildInteractionKvScope(
+      resolution.desired_state, context.owner_kind, context.owner_user_id);
   const auto result =
       naim::controller::InteractionHttpExecutorFactory(support_, context.dispatch_timeout_ms,
                                                        job_deadline)
           .MakeSessionExecutor()
-          .Execute(resolution, context);
+          .Execute(execution_resolution, context);
   // A job without an approved draft tells the owner how the model stopped.
   authoring->model_end = json{
       {"text", naim::controller::TruncateUtf8(result.content,
@@ -555,6 +562,8 @@ void InteractionHttpService::StreamPreparedInteractionSse(
   PlaneInteractionResolution resolution = std::move(setup.resolution);
   InteractionRequestContext request_context =
       std::move(setup.request_context);
+  resolution.request_kv_scope = BuildInteractionKvScope(
+      resolution.desired_state, request_context.owner_kind, request_context.owner_user_id);
   ResolvedInteractionPolicy resolved_policy =
       std::move(setup.resolved_policy);
 

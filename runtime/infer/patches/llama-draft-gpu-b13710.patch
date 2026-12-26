@@ -1,0 +1,334 @@
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1798,7 +1798,15 @@
+                 return flag && std::strcmp(flag, "1") == 0;
+             }();
+             std::vector<int32_t> path;
+-            if (lookahead && !sample && dp.temp <= 0.0f && params.p_min <= 0.0f &&
++            static const bool check_gpu = [] {
++                const char * flag = std::getenv("NAIM_DRAFT_CHECK_PATH");
++                return flag && std::strcmp(flag, "1") == 0;
++            }();
++            const float * anchor = lattice + (size_t) beg * n_embd_dec;
++            const bool gpu_path = lookahead && !sample && dp.temp <= 0.0f && params.p_min <= 0.0f &&
++                n_block_tokens <= n_embd_dec && n_block_tokens <= 64 && selector_top_k <= 64 &&
++                anchor[0] == -15001.0f;
++            if ((!gpu_path || check_gpu) && lookahead && !sample && dp.temp <= 0.0f && params.p_min <= 0.0f &&
+                     selector_top_k > 1 && selector_top_k <= 64 && n_block_tokens <= 64) {
+                 const int k = selector_top_k;
+                 path.resize((size_t) n_block_tokens * k);
+@@ -1841,8 +1849,20 @@
+                 const int32_t top_k = selector_top_k;
+                 const float * scores = row + top_k + (size_t) predecessor * top_k;
+ 
+-                predecessor = !path.empty() ? path[i * top_k + predecessor] : (int32_t) std::distance(scores,
+-                        std::max_element(scores, scores + top_k));
++                if (gpu_path) {
++                    GGML_ASSERT(anchor[i] >= 0.0f && anchor[i] < top_k);
++                    if (check_gpu) {
++                        if (path.empty() || (int) anchor[i] != path[i * top_k + predecessor]) {
++                            LOG_WRN("NAIM draft path mismatch at step %d\n", i);
++                        } else if (i == n_block_tokens - 1) {
++                            LOG_INF("NAIM draft path checked %d\n", i);
++                        }
++                    }
++                    predecessor = (int32_t) anchor[i];
++                } else {
++                    predecessor = !path.empty() ? path[i * top_k + predecessor] : (int32_t) std::distance(scores,
++                            std::max_element(scores, scores + top_k));
++                }
+                 if (params.p_min > 0.0f || sample) {
+                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
+                     probs.resize(top_k);
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12487,12 +12487,66 @@
+     }
+ }
+ 
++static void ggml_compute_forward_internal_dflash2_conv(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * hidden = dst->src[0];
++    const ggml_tensor * dynamic = dst->src[1];
++    const ggml_tensor * base = dst->src[2];
++
++    const int64_t hidden_size = hidden->ne[0];
++    const int64_t kernel_size = base->ne[1];
++    const int64_t block_size = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
++    const int64_t group_size = dst->op_params[GGML_INTERNAL_OP_PARAMS + 1];
++    const int64_t side = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
++
++    GGML_ASSERT(hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 &&
++            base->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_is_contiguous(hidden) && ggml_is_contiguous(dynamic) &&
++            ggml_is_contiguous(base) && ggml_is_contiguous(dst));
++    GGML_ASSERT(block_size > 0 && group_size > 0 && (side == 0 || side == 1));
++    GGML_ASSERT(ggml_is_matrix(hidden) && ggml_is_matrix(dynamic) && ggml_are_same_shape(hidden, dst) &&
++            hidden->ne[1] % block_size == 0 && hidden_size % group_size == 0 &&
++            dynamic->ne[1] == hidden->ne[1] && dynamic->ne[0] == 2 * (hidden_size / group_size) * kernel_size &&
++            base->ne[0] == hidden_size && base->ne[2] == 2 && base->ne[3] == 1);
++
++    const int64_t n_groups = hidden_size / group_size;
++    const int64_t n_taps = std::min(kernel_size, block_size);
++    const auto * hidden_data = static_cast<const float *>(hidden->data);
++    const auto * dynamic_data = static_cast<const float *>(dynamic->data) + side * n_groups * kernel_size;
++    const auto * base_data = static_cast<const float *>(base->data) + side * hidden_size * kernel_size;
++    auto * out = static_cast<float *>(dst->data);
++
++    const int64_t n = ggml_nelements(dst);
++    const int64_t first = n * params->ith / params->nth;
++    const int64_t last = n * (params->ith + 1) / params->nth;
++    for (int64_t index = first; index < last; ++index) {
++        const int64_t token = index / hidden_size;
++        const int64_t channel = index % hidden_size;
++        const int64_t pos = token % block_size;
++        const float * coeff = dynamic_data + token * dynamic->ne[0] + channel / group_size;
++
++        float sum = 0.0f;
++        for (int64_t tap = 0; tap < n_taps; ++tap) {
++            const float weight = coeff[tap * n_groups] + base_data[channel + tap * hidden_size];
++            const float value = tap <= pos ? hidden_data[index - tap * hidden_size] : 0.0f;
++            // Keep the multiplication separate from the sum, as in the decomposed graph.
++            volatile float term = weight * value;
++            sum = tap == 0 ? term : sum + term;
++        }
++        out[index] = sum;
++    }
++}
++
+ typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
+ 
+ static const struct {
+     const char         * id;
+     ggml_internal_op_fun fun;
+ } ggml_internal_ops[] = {
++    // The host selector reads the original lattice when the anchor stays zero.
++    { "ggml_internal_draft_path", [](const ggml_compute_params *, ggml_tensor *) {} },
++    { "ggml_internal_dflash2_conv", ggml_compute_forward_internal_dflash2_conv },
+     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
+     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+ };
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -1316,6 +1316,141 @@
+         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
+ }
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
++static __global__ void dflash2_conv_f32(
++        const float * hidden, const float * dynamic, const float * base, float * out,
++        int hidden_size, int64_t dynamic_stride, int block_size, int group_size, int64_t n_taps) {
++    const int channel = blockIdx.x * blockDim.x + threadIdx.x;
++    if (channel >= hidden_size) {
++        return;
++    }
++
++    const int token = blockIdx.y;
++    const int pos = token % block_size;
++    const int n_groups = hidden_size / group_size;
++    const int64_t index = (int64_t) token * hidden_size + channel;
++    const float * coeff = dynamic + token * dynamic_stride + channel / group_size;
++
++    float sum = 0.0f;
++    for (int64_t tap = 0; tap < n_taps; ++tap) {
++        const float weight = __fadd_rn(coeff[tap * n_groups], base[channel + tap * hidden_size]);
++        const float value = tap <= pos ? hidden[index - tap * hidden_size] : 0.0f;
++        const float term = __fmul_rn(weight, value);
++        sum = tap == 0 ? term : __fadd_rn(sum, term);
++    }
++    out[index] = sum;
++}
++
++static bool ggml_cuda_internal_dflash2_conv_supported(const ggml_tensor * op) {
++    const ggml_tensor * hidden = op->src[0];
++    const ggml_tensor * dynamic = op->src[1];
++    const ggml_tensor * base = op->src[2];
++    const int32_t block_size = op->op_params[GGML_INTERNAL_OP_PARAMS + 0];
++    const int32_t group_size = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
++    const int32_t side = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
++
++    return hidden != nullptr && dynamic != nullptr && base != nullptr &&
++        hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 &&
++        base->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
++        ggml_is_contiguous(hidden) && ggml_is_contiguous(dynamic) &&
++        ggml_is_contiguous(base) && ggml_is_contiguous(op) &&
++        ggml_is_matrix(hidden) && ggml_is_matrix(dynamic) && ggml_are_same_shape(hidden, op) &&
++        hidden->ne[0] > 0 && hidden->ne[0] <= INT32_MAX - 255 &&
++        hidden->ne[1] > 0 && hidden->ne[1] <= 65535 &&
++        block_size > 0 && hidden->ne[1] % block_size == 0 &&
++        group_size > 0 && hidden->ne[0] % group_size == 0 && (side == 0 || side == 1) &&
++        base->ne[0] == hidden->ne[0] && base->ne[1] > 0 && base->ne[2] == 2 && base->ne[3] == 1 &&
++        dynamic->ne[1] == hidden->ne[1] &&
++        dynamic->ne[0] > 0 && dynamic->ne[0] % (2 * (hidden->ne[0] / group_size)) == 0 &&
++        dynamic->ne[0] / (2 * (hidden->ne[0] / group_size)) == base->ne[1];
++}
++
++static void ggml_cuda_internal_dflash2_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * hidden = dst->src[0];
++    const ggml_tensor * dynamic = dst->src[1];
++    const ggml_tensor * base = dst->src[2];
++    const int block_size = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
++    const int group_size = dst->op_params[GGML_INTERNAL_OP_PARAMS + 1];
++    const int64_t side = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
++    const int hidden_size = hidden->ne[0];
++    const int64_t kernel_size = base->ne[1];
++    const int64_t n_taps = std::min<int64_t>(kernel_size, block_size);
++
++    constexpr int threads = 256;
++    const dim3 grid((hidden_size + threads - 1) / threads, hidden->ne[1]);
++    dflash2_conv_f32<<<grid, threads, 0, ctx.stream()>>>(
++            static_cast<const float *>(hidden->data),
++            static_cast<const float *>(dynamic->data) + side * (hidden_size / group_size) * kernel_size,
++            static_cast<const float *>(base->data) + side * hidden_size * kernel_size,
++            static_cast<float *>(dst->data), hidden_size, dynamic->ne[0], block_size, group_size, n_taps);
++}
++#endif
++
++// The anchor row is zero and has no candidate scores. Use it for the
++// chosen indices only. Keep the full lattice for sampling and CPU fallback.
++static __global__ void draft_path_f32(float * data, int width, int length, int k) {
++    __shared__ float value[2][64];
++    __shared__ unsigned char path[64][64];
++    __shared__ int invalid;
++    const int prev = threadIdx.x;
++    float * anchor = data + (size_t) blockIdx.x * width * length;
++    if (prev == 0) {
++        invalid = 0;
++    }
++    value[length & 1][prev] = 0.0f;
++    __syncthreads();
++    for (int i = length - 1; i > 0; --i) {
++        if (prev < k && (i > 1 || prev == 0)) {
++            const float * scores = anchor + (size_t) i * width + k + prev * k;
++            float peak = -INFINITY;
++            for (int j = 0; j < k; ++j) {
++                peak = fmaxf(peak, scores[j]);
++            }
++            float sum = 0.0f;
++            float best = -1.0f;
++            int choice = 0;
++            for (int j = 0; j < k; ++j) {
++                const float weight = expf(scores[j] - peak);
++                sum += weight;
++                const float score = weight * (1.0f + value[(i+1) & 1][j]);
++                if (score > best) {
++                    best = score;
++                    choice = j;
++                }
++            }
++            if (!isfinite(sum) || !(sum > 0.0f)) {
++                atomicExch(&invalid, 1);
++            }
++            path[i][prev] = choice;
++            value[i & 1][prev] = best / sum;
++        }
++        __syncthreads();
++    }
++    if (prev == 0 && !invalid) {
++        int p = 0;
++        for (int i = 1; i < length; ++i) {
++            p = path[i][p];
++            anchor[i] = (float) p;
++        }
++        anchor[0] = -15001.0f;
++    }
++}
++
++static bool draft_path_supported(const ggml_tensor * op) {
++    const int k = op->op_params[GGML_INTERNAL_OP_PARAMS];
++    return op->src[0] && op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
++           ggml_are_same_shape(op, op->src[0]) && op->src[0]->type == GGML_TYPE_F32 &&
++           k > 1 && k <= 64 && op->ne[0] >= k*(k+1) && op->ne[0] <= INT32_MAX &&
++           op->ne[1] > 1 && op->ne[1] <= 64 && op->ne[1] <= op->ne[0] &&
++           op->ne[2] > 0 && op->ne[2] <= INT32_MAX && op->ne[3] == 1;
++}
++
++static void draft_path_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    GGML_ASSERT(draft_path_supported(dst) && dst->data == dst->src[0]->data);
++    draft_path_f32<<<dst->ne[2], 64, 0, ctx.stream()>>>((float *) dst->data,
++        dst->ne[0], dst->ne[1], dst->op_params[GGML_INTERNAL_OP_PARAMS]);
++}
++
+ struct ggml_cuda_internal_op {
+     const char * id;
+     bool (*supported)(const ggml_tensor * op);
+@@ -1323,6 +1458,10 @@
+ };
+ 
+ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
++    { "ggml_internal_draft_path", draft_path_supported, draft_path_forward },
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
++    { "ggml_internal_dflash2_conv", ggml_cuda_internal_dflash2_conv_supported, ggml_cuda_internal_dflash2_conv },
++#endif
+     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
+     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+ #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+--- a/src/models/dflash2.cpp
++++ b/src/models/dflash2.cpp
+@@ -1,6 +1,9 @@
+ #include "models.h"
+ 
+ #include "llama-impl.h"
++
++#include <cstdlib>
++#include <cstring>
+ 
+ void llama_model_dflash::load_tensors_dflash2() {
+     LLAMA_LOAD_LOCALS;
+@@ -48,6 +51,18 @@
+         layer.dflash_ffn_conv_base  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_BASE, i), { n_embd, kernel, 2 }, 0);
+         layer.dflash_ffn_conv_proj  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_PROJ,  "weight", i), { n_embd, projected }, 0);
+     }
++}
++
++// Keep the decomposed graph available for A/B performance and output checks.
++static bool dflash2_fused_conv_enabled(const ggml_tensor * base) {
++    static const char * flag = std::getenv("LLAMA_DFLASH2_FUSED_CONV");
++    if (flag == nullptr || std::strcmp(flag, "1") != 0 || base->buffer == nullptr) {
++        return false;
++    }
++
++    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(base->buffer));
++    ggml_backend_reg_t reg = dev == nullptr ? nullptr : ggml_backend_dev_backend_reg(dev);
++    return reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+ }
+ 
+ ggml_tensor * llama_model_dflash::build_dflash2_conv(
+@@ -76,6 +91,22 @@
+     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
+         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
+     }
++    if (hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32 &&
++            ggml_is_matrix(hidden) && ggml_is_matrix(dynamic) && ggml_is_contiguous(base) &&
++            hidden_size % group_size == 0 && dynamic->ne[0] == 2 * n_groups * kernel_size &&
++            base->ne[0] == hidden_size && base->ne[1] == kernel_size && base->ne[2] == 2 && base->ne[3] == 1 &&
++            block_size > 0 && block_size <= INT32_MAX && group_size <= INT32_MAX &&
++            n_tokens <= 65535 && hidden_size <= INT32_MAX - 255 && dflash2_fused_conv_enabled(base)) {
++        ggml_tensor * args[] = { hidden, dynamic, base };
++        static char op_id[] = "ggml_internal_dflash2_conv";
++        ggml_tensor * result = ggml_custom_4d(ctx0, GGML_TYPE_F32, hidden_size, n_tokens, 1, 1,
++                args, 3, nullptr, GGML_N_TASKS_MAX, op_id);
++        result->op_params[GGML_INTERNAL_OP_PARAMS + 0] = block_size;
++        result->op_params[GGML_INTERNAL_OP_PARAMS + 1] = group_size;
++        result->op_params[GGML_INTERNAL_OP_PARAMS + 2] = side;
++        return result;
++    }
++
+     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
+     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
+     ggml_tensor * coeff_all = ggml_view_4d(ctx0, coeffs, 1, n_groups, kernel_size, n_tokens,
+@@ -202,6 +233,13 @@
+         packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
+     }
+ 
++    const char * gpu_path = std::getenv("NAIM_DRAFT_GPU_PATH");
++    if (gpu_path && gpu_path[0] == '1' && !gpu_path[1] && top_k > 1 && top_k <= 64 &&
++            block_size > 1 && block_size <= 64 && n_embd >= block_size && ggml_is_contiguous(packed)) {
++        static char op[] = "ggml_internal_draft_path";
++        packed = ggml_custom_inplace(ctx0, packed, nullptr, 0, nullptr, 1, op);
++        packed->op_params[GGML_INTERNAL_OP_PARAMS] = (int32_t) top_k;
++    }
+     packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
+     g.cb(packed, "dflash2_lattice", -1);
+     res->t_h_nextn = packed;

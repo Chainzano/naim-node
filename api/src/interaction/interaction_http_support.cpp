@@ -93,6 +93,7 @@ std::string InteractionHttpSupport::BuildInteractionRuntimeRequestBody(
           resolved_policy,
           structured_output_json,
           force_stream,
+          resolution.request_kv_scope,
       });
 }
 

@@ -6,11 +6,13 @@
 #include <array>
 #include <cctype>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 
 #include <nlohmann/json.hpp>
 
@@ -78,6 +80,33 @@ void Note(const std::string& text) {
 std::string NodeName() {
   const std::string node_name = EnvOrEmpty("NAIM_NODE_NAME");
   return node_name.empty() ? std::string{"this node"} : node_name;
+}
+
+long long Dflash2DraftReserveMiB(const std::vector<std::string>& args) {
+  bool dflash2 = false;
+  bool offload = true;
+  std::string draft_path;
+  for (std::size_t index = 1; index + 1 < args.size(); ++index) {
+    const auto& option = args[index];
+    if (option == "--spec-type") {
+      dflash2 = args[++index] == "draft-dflash2";
+    } else if (option == "-md" || option == "--model-draft" || option == "--spec-draft-model") {
+      draft_path = args[++index];
+    } else if (option == "-ngld" || option == "--n-gpu-layers-draft" ||
+               option == "--gpu-layers-draft" || option == "--spec-draft-ngl") {
+      offload = args[++index] != "0";
+    }
+  }
+  if (!dflash2 || !offload || draft_path.empty()) {
+    return 0;
+  }
+  std::error_code error;
+  const auto bytes = fs::file_size(draft_path, error);
+  if (error) {
+    throw std::runtime_error("DFlash2 could not determine the size of the draft GGUF");
+  }
+  constexpr std::uintmax_t kBytesPerMiB = 1024 * 1024;
+  return static_cast<long long>(bytes / kBytesPerMiB + (bytes % kBytesPerMiB != 0));
 }
 
 // The GPUs of this infer container with their free memory and the plane share.
@@ -295,6 +324,9 @@ std::optional<std::string> GpuMemoryPreflight::CheckLlamaServer(
          std::to_string(fit.exit_code) + ")");
     return std::nullopt;
   }
+  // llama-fit-params sizes only the target. Reserve the full draft file on the
+  // first GPU, the default device for a single-GPU replica.
+  need.front() += Dflash2DraftReserveMiB(server_args);
   for (std::size_t index = 0; index < need.size() && index < devices->size(); ++index) {
     if (need[index] > 0) {
       need[index] += kMarginMiB;

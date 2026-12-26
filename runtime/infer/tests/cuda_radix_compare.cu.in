@@ -1,0 +1,74 @@
+
+#define CHECK(x)                                                                                             \
+    do {                                                                                                     \
+        if ((x) != cudaSuccess)                                                                              \
+            return 2;                                                                                        \
+    } while (0)
+int main(int argc, char **) {
+    const bool sparse = argc > 1;
+    std::mt19937 gen(731);
+    for (int rows : {16, 128, 192})
+        for (int blocks : {1, 7, 64}) {
+            std::vector<int> h(rows * blocks * 256);
+            std::vector<top_k_radix_state> in(rows), a(rows), b(rows);
+            int *d;
+            top_k_radix_state *x, *y;
+            const size_t bytes = rows * sizeof(*x);
+            CHECK(cudaMalloc(&d, h.size() * sizeof(int)));
+            CHECK(cudaMalloc(&x, bytes));
+            CHECK(cudaMalloc(&y, bytes));
+            for (int t = 0; t < (sparse ? 41 : 40); t++) {
+                for (int r = 0; r < rows; r++) {
+                    int sum = 0;
+                    for (int j = 0; j < blocks * 256; j++) {
+                        int v = t % 4 == 0 ? (j % 256 == r ? 3 : 0) : int(gen() % 8);
+                        h[r * blocks * 256 + j] = v;
+                        sum += v;
+                    }
+                    in[r] = {0, 0,
+                             t == 40 ? 1
+                                     : (t % 3 == 0   ? 1
+                                        : t % 3 == 1 ? sum
+                                                     : int(1 + gen() % sum)),
+                             0};
+                }
+                CHECK(cudaMemcpy(d, h.data(), h.size() * sizeof(int), cudaMemcpyHostToDevice));
+                CHECK(cudaMemcpy(x, in.data(), bytes, cudaMemcpyHostToDevice));
+                CHECK(cudaMemcpy(y, in.data(), bytes, cudaMemcpyHostToDevice));
+                baseline<256, 8><<<rows, 256>>>(d, x, blocks, 8 * (t % 4));
+                top_k_radix_select<256, 8><<<rows, 256>>>(d, y, blocks, 8 * (t % 4));
+                CHECK(cudaMemcpy(a.data(), x, bytes, cudaMemcpyDeviceToHost));
+                CHECK(cudaMemcpy(b.data(), y, bytes, cudaMemcpyDeviceToHost));
+                for (int r = 0; r < rows; r++)
+                    if (a[r].prefix != b[r].prefix || a[r].rank != b[r].rank ||
+                        a[r].prefix_mask != b[r].prefix_mask)
+                        return 3;
+            }
+            // Profile the last histogram. Repeated passes use shift zero and converge
+            // to the same residual rank for both kernels. Times are in microseconds.
+            cudaEvent_t start, stop;
+            CHECK(cudaEventCreate(&start));
+            CHECK(cudaEventCreate(&stop));
+            printf("rows %d blocks %d us", rows, blocks);
+            for (int alt : {0, 1, 1, 0}) {
+                CHECK(cudaEventRecord(start));
+                for (int i = 0; i < 1000; i++) {
+                    if (alt)
+                        top_k_radix_select<256, 8><<<rows, 256>>>(d, y, blocks, 0);
+                    else
+                        baseline<256, 8><<<rows, 256>>>(d, x, blocks, 0);
+                }
+                CHECK(cudaEventRecord(stop));
+                CHECK(cudaEventSynchronize(stop));
+                float ms;
+                CHECK(cudaEventElapsedTime(&ms, start, stop));
+                printf(" %.3f", ms);
+            }
+            puts("");
+            CHECK(cudaEventDestroy(start));
+            CHECK(cudaEventDestroy(stop));
+            CHECK(cudaFree(d));
+            CHECK(cudaFree(x));
+            CHECK(cudaFree(y));
+        }
+}

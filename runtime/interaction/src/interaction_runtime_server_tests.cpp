@@ -25,12 +25,14 @@
 #undef private
 
 #include "naim/control/interaction/interaction_completion_policy_support.h"
+#include "naim/control/interaction/interaction_kv_scope.h"
 #include "naim/control/interaction/interaction_payload_builder.h"
 #include "naim/control/interaction/interaction_runtime_request_codec.h"
 #include "naim/control/interaction/interaction_service.h"
 #include "naim/control/skills/plane_skills_service.h"
 #include "naim/control/skills/plane_tools_service.h"
 #include "naim/runtime/interaction/tool_disclosure_service.h"
+#include "naim/security/crypto_utils.h"
 #include "naim/state/state_json.h"
 
 using naim::FindHttpHeaderValue;
@@ -957,6 +959,10 @@ void TestRuntimeHttpTokenGateCoversAllExecutionPaths() {
         TempDir temp;
         auto state = BuildDesiredState();
         state.interaction->max_prompt_tokens = 0;
+        state.protected_plane = true;
+        state.inference.runtime_engine = "llama.cpp";
+        state.inference.enable_prefix_caching = true;
+        const auto scope = naim::controller::BuildInteractionKvScope(state, "user", 1);
         WriteSnapshot(temp.path(), state);
         ProvidedPayloadCaptureServer upstream(streaming ? 1 : 0);
         naim::interaction_runtime::InteractionRuntimeConfig config;
@@ -968,17 +974,27 @@ void TestRuntimeHttpTokenGateCoversAllExecutionPaths() {
         naim::interaction_runtime::InteractionRuntimeServer runtime(config);
         auto payload = ProvidedPayload();
         payload["stream"] = streaming;
+        payload["__naim_kv_scope"] = std::string(64, 'a');
+        payload["__naim_kv_proof"] = std::string(64, 'b');
         auto body = payload.dump();
         if (wrapped) {
           naim::controller::InteractionRuntimeExecutionRequest execution;
           execution.desired_state = state;
           execution.payload = payload;
+          execution.request_kv_scope = scope;
           execution.force_stream = streaming;
           execution.structured_output_json = true;
           execution.resolved_policy =
               naim::controller::InteractionCompletionPolicySupport{}
                   .ResolvePolicy(state, payload);
-          body = naim::controller::InteractionRuntimeRequestCodec{}.Serialize(execution);
+          const auto encoded =
+              naim::controller::InteractionRuntimeRequestCodec{}.Serialize(execution);
+          auto envelope = nlohmann::json::parse(encoded);
+          Expect(!envelope.at("payload").contains("__naim_kv_scope") &&
+                     !envelope.at("payload").contains("__naim_kv_proof"),
+                 "controller must strip client KV fields before encoding");
+          envelope["payload"] = payload;
+          body = envelope.dump();
         }
         std::ostringstream wire;
         wire << "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
@@ -1002,6 +1018,18 @@ void TestRuntimeHttpTokenGateCoversAllExecutionPaths() {
                  "valid runtime token or existing unconfigured-token mode was rejected");
           Expect(upstream.request_received(),
                  "authorized runtime request did not reach synthetic peer");
+          const auto upstream_payload = nlohmann::json::parse(upstream.request_body());
+          if (wrapped && token_case == 2) {
+            const auto key = naim::ComputeHmacSha256Hex("expected-test-token", "naim-infer-kv-v1");
+            Expect(upstream_payload.value("__naim_kv_scope", "") == scope &&
+                       upstream_payload.value("__naim_kv_proof", "") ==
+                           naim::ComputeHmacSha256Hex(key, scope),
+                   "authenticated envelope must replace spoofed KV scope and proof");
+          } else {
+            Expect(!upstream_payload.contains("__naim_kv_scope") &&
+                       !upstream_payload.contains("__naim_kv_proof"),
+                   "raw or unauthenticated route must omit client KV scope and proof");
+          }
           Expect(response.find("x-naim-context-mode: provided_only") != std::string::npos,
                  "authorized provided request lost context acknowledgement");
         }
@@ -1428,6 +1456,70 @@ void TestRawRequestOfPlaneWithSkillsUsesController() {
   server.AddControllerProxyCredentials(with_session, &headers);
   Expect(headers.size() == 1 && header("X-Naim-Session-Token") == "client-session",
          "the runtime forwards the session of the client and adds no plane credential");
+}
+
+void TestInteractionKvScopeOwnerIsolation() {
+  using namespace naim::controller;
+  auto state = BuildDesiredState();
+  state.protected_plane = true;
+  state.inference.runtime_engine = "llama.cpp";
+  state.inference.enable_prefix_caching = true;
+  const auto first = BuildInteractionKvScope(state, "user", 10);
+  Expect(IsInteractionKvScope(first) && first == BuildInteractionKvScope(state, "user", 10),
+         "the same owner must have a stable lowercase scope");
+  Expect(first != BuildInteractionKvScope(state, "user", 11) &&
+             BuildInteractionKvScope(state, "user", std::nullopt).empty() &&
+             BuildInteractionKvScope(state, "anonymous", 10).empty() &&
+             BuildInteractionKvScope(state, "service_account:one", std::nullopt).empty(),
+         "only identified owners get independent scopes");
+  const auto external = BuildInteractionKvScope(state, "external_subject:one:subject", std::nullopt);
+  Expect(IsInteractionKvScope(external) &&
+             external != BuildInteractionKvScope(state, "external_subject:one:other", std::nullopt) &&
+             external != BuildInteractionKvScope(state, "external_subject:two:subject", std::nullopt),
+         "scope must bind the full external subject including the service");
+  auto second_plane = state;
+  second_plane.plane_name = "second-plane";
+  Expect(first != BuildInteractionKvScope(second_plane, "user", 10),
+         "the same user must have different scopes on different planes");
+
+  PlaneInteractionResolution resolution;
+  resolution.desired_state = state;
+  auto provided = ProvidedPayload();
+  provided["__naim_kv_scope"] = std::string(64, 'a');
+  provided["__naim_kv_proof"] = std::string(64, 'b');
+  InteractionRequestContext context;
+  Expect(!InteractionRequestValidator{}.ValidateAndNormalizeRequest(resolution, provided, &context) &&
+             !context.payload.contains("__naim_kv_scope") &&
+             !context.original_payload.contains("__naim_kv_proof"),
+         "provided-only validation must discard both spoofed fields");
+
+  const auto proof = SignInteractionKvScope(state, "fixture-token", first);
+  Expect(IsInteractionKvScope(proof) &&
+             SignInteractionKvScope(state, "", first).empty() &&
+             SignInteractionKvScope(state, "fixture-token", std::string(64, 'F')).empty(),
+         "a proof needs a token and a well formed scope");
+  {
+    auto disabled = state;
+    // All non-eligible configurations must omit both fields, even if a
+    // previously prepared request still carries a valid value.
+    disabled.protected_plane = false;
+    auto payload = provided;
+    ApplyInteractionKvScope(payload, disabled, first, proof);
+    Expect(!payload.contains("__naim_kv_scope") && !payload.contains("__naim_kv_proof"),
+           "an unprotected request must not carry a scope");
+    disabled.protected_plane = true;
+    disabled.inference.runtime_engine = "vllm";
+    payload = provided;
+    ApplyInteractionKvScope(payload, disabled, first, proof);
+    Expect(!payload.contains("__naim_kv_scope") && !payload.contains("__naim_kv_proof"),
+           "vLLM must not receive llama.cpp KV fields");
+    disabled.inference.runtime_engine = "llama.cpp";
+    disabled.inference.enable_prefix_caching = false;
+    payload = provided;
+    ApplyInteractionKvScope(payload, disabled, first, proof);
+    Expect(!payload.contains("__naim_kv_scope") && !payload.contains("__naim_kv_proof"),
+           "disabled caching must omit KV fields");
+  }
 }
 
 void TestWrappedRequestNeverUsesRawProxy() {
@@ -1953,6 +2045,7 @@ int interaction_runtime_server_tests() {
   TestStructuredOutputBrowsingReviewIsMetadataOnly();
   TestRawRequestFallsBackWithoutSnapshot();
   TestRawRequestOfPlaneWithSkillsUsesController();
+  TestInteractionKvScopeOwnerIsolation();
   TestWrappedRequestNeverUsesRawProxy();
   TestPlaneNetworkSkillsTargetUsesContainerPort();
   TestPlaneNetworkWebGatewayTargetUsesPlaneDns();

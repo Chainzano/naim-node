@@ -33,6 +33,9 @@ struct PlaneInteractionResolution {
   std::optional<naim::RuntimeStatus> runtime_status;
   std::optional<ControllerEndpointTarget> target;
   nlohmann::json status_payload;
+  // Request state set separately from the public payload.
+  std::string request_kv_scope;
+  std::string request_kv_proof;
 
   bool CanServe() const {
     return target.has_value() &&
@@ -83,6 +86,7 @@ struct InteractionRuntimeExecutionRequest {
   ResolvedInteractionPolicy resolved_policy;
   bool structured_output_json = false;
   bool force_stream = false;
+  std::string request_kv_scope;
 };
 
 struct InteractionSegmentSummary {

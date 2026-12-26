@@ -91,7 +91,11 @@ class ReplicaHandler(BaseHTTPRequestHandler):
             self.send_json({"error": "unknown fixture path"}, 404)
             return
         if not data["stream"]:
-            self.send_json({"replica": replica, "choices": [{"finish_reason": "stop"}]})
+            reply = {"replica": replica, "choices": [{"finish_reason": "stop"}]}
+            if "json_schema" in data.get("response_format", {}):
+                schema = data["response_format"]["json_schema"]["schema"]
+                reply["property_order"] = list(schema["properties"])
+            self.send_json(reply)
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")

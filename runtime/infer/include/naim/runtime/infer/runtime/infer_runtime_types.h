@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -7,7 +8,11 @@
 
 namespace naim::infer {
 
+class UserKvSlots;
+
 struct RuntimeConfig {
+  std::shared_ptr<UserKvSlots> user_kv_slots;
+  bool protected_plane = false;
   nlohmann::json raw;
   std::string plane_name;
   std::string instance_name;
@@ -68,6 +73,11 @@ struct RuntimeConfig {
   std::string gateway_listen_host;
   int gateway_listen_port = 80;
   std::string gateway_server_name;
+  // Zero uses the physical device groups observed by replica health probes.
+  std::size_t prefill_devices = 0;
+  // Stable physical device identifiers for a local model process.
+  std::vector<std::string> gpu_device_ids;
+  bool trace_inference = false;
   std::vector<std::string> replica_upstreams;
   nlohmann::json gpu_nodes = nlohmann::json::array();
   nlohmann::json serving_workers = nlohmann::json::array();

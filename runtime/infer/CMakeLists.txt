@@ -33,6 +33,7 @@ target_link_libraries(
     llama
   PRIVATE
     CURL::libcurl
+    ${CMAKE_DL_LIBS}
 )
 naim_enable_strict_warnings(naim-infer-runtime)
 # llama.cpp is built in this tree and is not part of the installed package,
@@ -57,6 +58,12 @@ if(NOT WIN32)
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/replica_failover.py"
           "$<TARGET_FILE:naim-inferctl>")
       set_tests_properties(infer-replica-failover PROPERTIES TIMEOUT 90)
+      add_test(NAME infer-auto-draft
+        COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/auto_draft.py"
+          "$<TARGET_FILE:naim-inferctl>")
+      # A delayed loopback probe causes real failover during routing assertions.
+      set_tests_properties(infer-auto-draft PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
     endif()
   endif()
 

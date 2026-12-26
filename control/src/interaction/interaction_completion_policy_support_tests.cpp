@@ -323,6 +323,33 @@ void TestPlaneOwnsThinkingPolicyAndPayload() {
                  "all protocols should leave hidden-thinking prose to the Skill");
         }
       }
+      auto muse = resolution;
+      muse.status_payload["active_model_id"] = "Muse-Glimmer-1.5-30B-Uncensored-GGUF-Q8_0";
+      muse.desired_state.inference.runtime_engine = "llama.cpp";
+      muse.desired_state.inference.reasoning_parser.clear();
+      for (const std::string mode : {"instant", "standard", "auto", "high"}) {
+        const nlohmann::json request = {
+            {"reasoning_mode", mode}, {"reasoning_effort", "xhigh"},
+            {"thinking_budget_tokens", 999}, {"reasoning_budget_tokens", 777},
+            {"reasoning_format", "none"}, {"reasoning_control", true},
+            {"chat_template_kwargs", {{"reasoning_effort", "xhigh"}}}};
+        const auto policy = support.ResolvePolicy(muse.desired_state, request);
+        for (const bool stream : {true, false}) {
+          const auto upstream = nlohmann::json::parse(
+              naim::controller::BuildInteractionUpstreamBodyPayload(
+                  muse, request, stream, policy, false));
+          const bool enabled = plane_thinking && std::string(protocol) == "default";
+          Expect(upstream.at("chat_template_kwargs") ==
+                     nlohmann::json{{"enable_thinking", enabled},
+                                    {"reasoning_effort", enabled ? "high" : "low"}},
+                 "Muse effort must follow the effective plane policy in all budget modes");
+          Expect(!upstream.contains("reasoning_effort") && !upstream.contains("reasoning_mode") &&
+                     !upstream.contains("reasoning_format") && !upstream.contains("reasoning_control") &&
+                     !upstream.contains("reasoning_budget_tokens") &&
+                     !upstream.contains("thinking_budget_tokens"),
+                 "Muse must strip untrusted template and budget controls");
+        }
+      }
       // An Inkling 2 plane gets the same decision as reasoning_effort.
       auto inkling = resolution;
       inkling.desired_state.inference.runtime_engine = "vllm";
@@ -495,6 +522,17 @@ void TestThinkingCapabilityMatchesExecution() {
         }
       }
     }
+  }
+  {
+    naim::controller::PlaneInteractionResolution muse;
+    muse.desired_state.interaction.emplace();
+    muse.desired_state.interaction->thinking_enabled = false;
+    muse.status_payload["active_model_id"] = "AtomicChat/Muse-Glimmer-1.5-30B";
+    const auto features = naim::controller::ResponseFeatures(muse);
+    Expect(features.at("thinking").at("effective") == true &&
+               features.at("thinking").at("reason") == "model_minimum_reasoning" &&
+               features.at("reasoning_summaries").at("effective") == false,
+           "minimum Muse effort must not enable public summaries");
   }
   // Inkling 2 reasons also at reasoning_effort none.
   for (const bool enabled : {false, true}) {

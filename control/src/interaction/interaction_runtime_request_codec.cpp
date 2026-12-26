@@ -1,6 +1,8 @@
 #include "naim/control/interaction/interaction_runtime_request_codec.h"
+#include "naim/control/interaction/interaction_kv_scope.h"
 
 #include <stdexcept>
+#include <utility>
 
 #include "naim/state/state_json.h"
 
@@ -90,15 +92,20 @@ ResolvedInteractionPolicy DeserializeResolvedPolicy(const json& value) {
 
 std::string InteractionRuntimeRequestCodec::Serialize(
     const InteractionRuntimeExecutionRequest& request) const {
-  return json{
+  auto payload = request.payload;
+  RemoveInteractionKvScope(payload);
+  json envelope{
       {"desired_state", json::parse(SerializeDesiredStateJson(request.desired_state))},
       {"status_payload", request.status_payload},
-      {"payload", request.payload},
+      {"payload", std::move(payload)},
       {"resolved_policy", SerializeResolvedPolicy(request.resolved_policy)},
       {"structured_output_json", request.structured_output_json},
       {"force_stream", request.force_stream},
+  };
+  if (IsInteractionKvScope(request.request_kv_scope)) {
+    envelope["request_kv_scope"] = request.request_kv_scope;
   }
-      .dump();
+  return envelope.dump();
 }
 
 InteractionRuntimeExecutionRequest InteractionRuntimeRequestCodec::Deserialize(
@@ -114,6 +121,12 @@ InteractionRuntimeExecutionRequest InteractionRuntimeRequestCodec::Deserialize(
   request.desired_state = DeserializeDesiredStateJson(value.at("desired_state").dump());
   request.status_payload = value.value("status_payload", json::object());
   request.payload = value.value("payload", json::object());
+  RemoveInteractionKvScope(request.payload);
+  const auto scope = value.find("request_kv_scope");
+  if (scope != value.end() && scope->is_string() &&
+      IsInteractionKvScope(scope->get_ref<const std::string&>())) {
+    request.request_kv_scope = scope->get<std::string>();
+  }
   request.resolved_policy =
       DeserializeResolvedPolicy(value.value("resolved_policy", json::object()));
   request.structured_output_json =

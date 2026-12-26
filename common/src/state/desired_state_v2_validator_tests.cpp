@@ -1,3 +1,4 @@
+#include "naim/runtime/draft_policy.h"
 #include "naim/runtime/model_runtime_paths.h"
 #include <algorithm>
 #include <chrono>
@@ -190,6 +191,29 @@ int desired_state_v2_validator_tests() {
     ExpectInvalid(unknown_backend, "llama-ray-backend");
   }
   {
+    auto scoped = RenderValid(llama_state, "user-kv-plan");
+    scoped.protected_plane = true;
+    scoped.inference.enable_prefix_caching = true;
+    Expect(naim::SetPlaneRuntimeToken(&scoped, "fixture-token"), "prepare scoped assignment");
+    const auto rendered = json::parse(naim::RenderInferRuntimeConfigJson(scoped));
+    Expect(rendered.at("plane").at("protected") == true, "render protected runtime");
+    bool checked = false;
+    for (const auto& plan : naim::BuildNodeComposePlans(scoped, {})) {
+      for (const auto& service : plan.services) {
+        const auto& env = service.environment;
+        if (service.inference_component == naim::InferenceComponent::Model) {
+          Expect(env.at("NAIM_INFER_KV_KEY").size() == 64 &&
+                     !env.contains("NAIM_PLANE_RUNTIME_TOKEN"),
+                 "only the derived verification key reaches the model proxy");
+          checked = true;
+        } else {
+          Expect(!env.contains("NAIM_INFER_KV_KEY"), "no key on unrelated services");
+        }
+      }
+    }
+    Expect(checked, "missing Infer service");
+  }
+  {
     const json mtp{{"method", "mtp"}, {"num_speculative_tokens", 2}};
     auto llama_mtp = llama_state;
     llama_mtp["runtime"]["speculative_config"] = mtp;
@@ -203,6 +227,117 @@ int desired_state_v2_validator_tests() {
       llama_mtp["runtime"]["speculative_config"]["num_speculative_tokens"] = tokens;
       ExpectInvalid(llama_mtp, "speculative-tokens-" + tokens.dump());
     }
+  }
+  {
+    auto llama_dflash = llama_state;
+    const json dflash_config{{"method", "dflash2"},
+                            {"num_speculative_tokens", 7},
+                            {"draft_file", "DBlaze-Qwen4.BF16.gguf"}};
+    llama_dflash["runtime"]["speculative_config"] = dflash_config;
+    const auto state = RenderValid(llama_dflash, "llama-dflash2");
+    Expect(naim::DesiredStateV2Projector::Project(state)["runtime"]["speculative_config"] ==
+               dflash_config,
+           "llama.cpp DFlash2 config was not projected");
+    for (const json& tokens : {json(0), json(8), json(true), json(1.5)}) {
+      auto invalid = llama_dflash;
+      invalid["runtime"]["speculative_config"]["num_speculative_tokens"] = tokens;
+      ExpectInvalid(invalid, "llama-dflash2-tokens-" + tokens.dump());
+    }
+    for (const auto* file : {"/naim/shared/drafts/model.gguf", "../model.gguf",
+                             "nested/model.gguf", "nested\\model.gguf", ".model.gguf",
+                             "model.GGUF", "my model.gguf", "model.gguf\n"}) {
+      auto invalid = llama_dflash;
+      invalid["runtime"]["speculative_config"]["draft_file"] = file;
+      ExpectInvalid(invalid, "llama-dflash2-invalid-draft-file");
+    }
+    auto missing_file = llama_dflash;
+    missing_file["runtime"]["speculative_config"].erase("draft_file");
+    ExpectInvalid(missing_file, "llama-dflash2-no-draft-file");
+
+    auto llama_auto = llama_dflash;
+    llama_auto["runtime"]["workers"] = 2;
+    llama_auto["infer"]["replicas"] = 2;
+    auto& auto_config = llama_auto["runtime"]["speculative_config"];
+    auto_config["method"] = "auto";
+    auto_config["replica_profiles"] = json::array({"gb10", "generic"});
+    const auto rendered = RenderValid(llama_auto, "llama-auto-draft");
+    std::vector<std::string> methods;
+    for (const auto& instance : rendered.instances) {
+      if (instance.role != naim::InstanceRole::Infer) continue;
+      const auto local = json::parse(
+          naim::RenderInferRuntimeConfigJsonForInstance(rendered, instance.name));
+      const auto& spec = local.at("inference").at("speculative_config");
+      methods.push_back(spec.at("method").get<std::string>());
+      if (methods.back() == "mtp") Expect(spec.at("num_speculative_tokens") == 2, "MTP depth");
+      if (methods.back() == "dflash2") Expect(spec == dflash_config, "DFlash2 settings");
+    }
+    Expect(methods == std::vector<std::string>({"auto", "dflash2", "mtp"}), "draft roles");
+    auto config = auto_config;
+    const std::vector<std::string> urls{"a", "b"};
+    auto route = [&](const std::string& body) {
+      return naim::runtime::DraftCandidates(config, urls, urls, body).at(0);
+    };
+    Expect(route(R"({"prompt":"Python function"})") == "a", "GB10 code");
+    Expect(route(R"({"prompt":"JSON","max_tokens":192})") == "b", "short JSON");
+    Expect(route(R"({"prompt":"JSON","max_completion_tokens":193})") == "a", "long JSON");
+    Expect(route(R"({"prompt":"hello"})") == "b", "unknown task");
+    config["replica_profiles"] = json::array({"strix_halo", "strix_halo"});
+    Expect(route(R"({"prompt":"Python function"})") == "b", "Halo code");
+    Expect(route(R"({"metadata":{"naim_task":"prose"}})") == "a", "Halo prose");
+    Expect(route(R"({"response_format":{"type":"json_schema"}})") == "a", "Halo JSON");
+    config["replica_profiles"] = json::array({"generic", "rtx_pro_6000"});
+    Expect(route(R"({"messages":[{"role":"user","content":"C++"}]})") == "b", "RTX code");
+    Expect(route("invalid") == "a", "bad payload");
+    Expect(naim::runtime::DraftCandidates(config, urls, {}, "{}").empty(), "unhealthy pool");
+    for (const auto& profiles : {json::array({"gb10"}), json::array({"gb10", "generic", "generic"}),
+                                 json::array({"gpu", "generic"}), json::array({"generic", "generic"}),
+                                 json::array({true, "gb10"}), json("gb10")}) {
+      auto invalid = llama_auto;
+      invalid["runtime"]["speculative_config"]["replica_profiles"] = profiles;
+      ExpectInvalid(invalid, "llama-auto-invalid-replica-profiles-" + profiles.dump());
+    }
+    auto muse = llama_auto;
+    auto& muse_config = muse["runtime"]["speculative_config"];
+    muse_config["draft_family"] = "muse-glimmer";
+    muse_config["num_speculative_tokens"] = 15;
+    const auto muse_plane = RenderValid(muse, "muse-auto");
+    methods.clear();
+    for (const auto& instance : muse_plane.instances) {
+      if (instance.role != naim::InstanceRole::Infer) continue;
+      const auto local = json::parse(
+          naim::RenderInferRuntimeConfigJsonForInstance(muse_plane, instance.name));
+      const auto& spec = local.at("inference").at("speculative_config");
+      methods.push_back(spec.value("method", "plain"));
+      if (!spec.empty()) {
+        Expect(spec.at("draft_family") == "muse-glimmer", "Muse family");
+        Expect(spec.at("num_speculative_tokens") == 15, "Muse depth");
+      }
+    }
+    Expect(methods == std::vector<std::string>({"auto", "dflash2", "plain"}), "Muse roles");
+    config = muse_config;
+    Expect(route(R"({"prompt":"hello","max_tokens":32})") == "a", "Muse short reply");
+    Expect(naim::runtime::DraftCandidates(config, urls, {"b"}, "{}") ==
+               std::vector<std::string>{"b"}, "Muse plain fallback");
+    muse_config["num_speculative_tokens"] = 16;
+    ExpectInvalid(muse, "muse-block-limit");
+    muse_config["num_speculative_tokens"] = 2;
+    muse_config["draft_family"] = "unknown";
+    ExpectInvalid(muse, "unknown-draft-family");
+    muse_config["draft_family"] = "muse-glimmer";
+    muse_config["method"] = "mtp";
+    muse_config.erase("replica_profiles");
+    muse_config.erase("draft_file");
+    ExpectInvalid(muse, "muse-no-mtp");
+
+    auto missing_profiles = llama_auto;
+    missing_profiles["runtime"]["speculative_config"].erase("replica_profiles");
+    ExpectInvalid(missing_profiles, "llama-auto-no-replica-profiles");
+    auto single_replica = llama_auto;
+    single_replica["infer"]["replicas"] = 1;
+    ExpectInvalid(single_replica, "llama-auto-one-replica");
+    auto custom_upstreams = llama_auto;
+    custom_upstreams["infer"]["env"]["NAIM_REPLICA_UPSTREAMS"] = "http://127.0.0.1:8080";
+    ExpectInvalid(custom_upstreams, "llama-auto-custom-upstreams");
   }
   {
     // The names go to Docker, so they have only letters, digits and hyphens.

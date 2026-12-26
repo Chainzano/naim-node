@@ -21,6 +21,7 @@ enum class ModelFamily {
   Generic,
   QwenLegacyChat,
   Gemma4,
+  MuseGlimmer,
 };
 
 struct ModelAdapterPolicy {
@@ -43,8 +44,7 @@ class ModelAdapter final {
       std::vector<std::string>* args,
       const ModelIdentity& identity);
   // Adds the llama-server speculative decoding arguments of
-  // runtime.speculative_config. Only the method "mtp" is supported: llama-server
-  // uses the multi-token prediction layer of the model as the draft.
+  // runtime.speculative_config after the renderer resolves the replica method.
   static void AppendSpeculativeLaunchArgs(
       std::vector<std::string>* args,
       const nlohmann::json& speculative_config);

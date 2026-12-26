@@ -116,6 +116,24 @@ void TestInteractionPayloadAdaptation() {
   }
 }
 
+void TestMuseGlimmer() {
+  const auto model = Id("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF");
+  auto alias = Id("maglev");
+  alias.cached_runtime_model_path = "/models/MUSE_GLIMMER-1.5.gguf";
+  Expect(ModelAdapter::DetectFamily(model) == ModelFamily::MuseGlimmer &&
+             ModelAdapter::DetectFamily(alias) == ModelFamily::MuseGlimmer &&
+             ModelAdapter::DetectFamily(Id("", "MuseGlimmer")) == ModelFamily::MuseGlimmer &&
+             ModelAdapter::DetectFamily(Id("museum")) == ModelFamily::Generic,
+         "Muse Glimmer identity detection");
+  std::vector<std::string> args;
+  ModelAdapter::AdaptLaunchArgs(&args, model);
+  ModelAdapter::AdaptLaunchArgs(&args, model);
+  Expect(args == std::vector<std::string>{"--jinja"}, "Muse needs one Jinja flag");
+  args = {"--no-jinja"};
+  ModelAdapter::AdaptLaunchArgs(&args, model);
+  Expect(args.size() == 1, "respect explicit launch arguments");
+}
+
 void TestPromptBuilder() {
   const json payload = {
       {"messages",
@@ -190,6 +208,13 @@ void TestSpeculativeLaunchArgs() {
       "--parallel", "4", "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"};
   Expect(args == expected, "expected llama-server MTP draft args");
 
+  args.clear();
+  ModelAdapter::AppendSpeculativeLaunchArgs(
+      &args, json{{"method", "dflash2"}, {"draft_file", "db.gguf"}, {"num_speculative_tokens", 7}});
+  Expect(args == std::vector<std::string>({"-md", "/naim/shared/drafts/db.gguf", "-ngld", "99",
+                                          "--spec-type", "draft-dflash2", "--spec-draft-n-max", "7"}),
+         "expected DFlash2 sidecar and depth");
+
   for (const json& invalid : {json{{"method", "eagle"}, {"num_speculative_tokens", 2}},
                               json{{"method", "mtp"}, {"num_speculative_tokens", 0}}}) {
     bool rejected = false;
@@ -210,6 +235,7 @@ int model_adapter_tests() {
   TestQwen4LaunchArgs();
   TestSpeculativeLaunchArgs();
   TestInteractionPayloadAdaptation();
+  TestMuseGlimmer();
   TestPromptBuilder();
   TestSanitizers();
   return 0;

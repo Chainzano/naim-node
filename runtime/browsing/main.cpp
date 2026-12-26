@@ -68,6 +68,7 @@ int main(int argc, char** argv) {
     }
 
     naim::browsing::BrowsingRuntimeConfig config;
+    config.listen_host = GetEnvOr("NAIM_WEBGATEWAY_LISTEN_HOST", "0.0.0.0");
     config.plane_name = GetEnvOr("NAIM_PLANE_NAME", "unknown");
     config.instance_name = GetEnvOr("NAIM_INSTANCE_NAME", "webgateway-unknown");
     config.instance_role = GetEnvOr("NAIM_INSTANCE_ROLE", "webgateway");

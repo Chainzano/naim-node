@@ -509,6 +509,53 @@ void TestLlamaReplicasOnTwoNodesAreReady() {
   std::cout << "ok: interaction-plane-resolver-llama-replicas-two-nodes" << '\n';
 }
 
+void TestLocalGatewayStatus() {
+  naim::controller::ControlSettings settings;
+  settings.node_names.node_agent = "buildhost";
+  const auto db = MakeTempDbPath("local-gateway");
+  naim::ControllerStore store(db);
+  store.Initialize();
+  auto state = TwoNodeReplicaState();
+  state.gateway.listen_host = "127.0.0.1";
+  store.ReplaceDesiredState(state, 1);
+  store.UpdatePlaneState(state.plane_name, "running");
+  naim::controller::TelemetryLiveStore telemetry;
+  const auto resolver = MakeReplicaResolver(settings, &telemetry);
+  const auto path = db + ".json";
+  const char* key = "NAIM_CONTROLLER_LOCAL_GATEWAY_STATUS";
+  naim::RuntimeStatus report;
+  report.plane_name = state.plane_name;
+  report.instance_name = "infer-remote-plane";
+  report.node_name = "buildhost";
+  report.instance_role = "infer";
+  report.runtime_backend = "llama-gateway";
+  report.runtime_phase = "running";
+  report.gateway_listen = "127.0.0.1:48158";
+  report.active_model_id = report.active_served_model_name = "test-model";
+  report.active_model_ready = report.gateway_ready = report.inference_ready = true;
+  report.launch_ready = report.ready = report.replica_health_managed = true;
+  report.replica_groups_expected = report.replica_groups_ready = 2;
+  report.replica_health_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  const auto serves = [&] {
+    naim::SaveRuntimeStatusJson(report, path);
+    return resolver.Resolve(db, state.plane_name).CanServe();
+  };
+  unsetenv(key);
+  Expect(!serves(), "local gateway status requires explicit configuration");
+  setenv(key, path.c_str(), 1);
+  Expect(serves(), "use the matching local gateway report");
+  report.plane_name = "other";
+  Expect(!serves(), "reject a different plane");
+  report.plane_name = state.plane_name;
+  report.replica_groups_expected = 3;
+  Expect(!serves(), "reject a different topology");
+  report.replica_groups_expected = 2;
+  report.replica_health_unix_ms -= 60000;
+  Expect(!serves(), "reject a stale local gateway report");
+  unsetenv(key);
+}
+
 void TestLiveReplicaHealthOverridesInventory() {
   naim::controller::ControlSettings settings;
   settings.node_names.node_agent = "buildhost";
@@ -673,6 +720,7 @@ void TestLiveReplicaHealthOverridesInventory() {
 int interaction_plane_resolver_tests() {
   TestProbedReplicaWithoutHostObservation();
   TestLlamaReplicasOnTwoNodesAreReady();
+  TestLocalGatewayStatus();
   TestLiveReplicaHealthOverridesInventory();
   TestRemoteLoopbackInteractionUsesHostdProxy();
   TestConfiguredControllerNodeUsesDirectLoopbackRoute();

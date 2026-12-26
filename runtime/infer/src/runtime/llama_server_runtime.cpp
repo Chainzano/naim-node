@@ -12,19 +12,23 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <sstream>
-#include <string_view>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include <gguf.h>
 #include <nlohmann/json.hpp>
 
 #include "naim/runtime/infer/app/infer_status_support.h"
+#include "naim/runtime/infer/runtime/gpu_execution_devices.h"
 #include "naim/runtime/infer/runtime/gpu_memory_preflight.h"
 #include "naim/runtime/infer/runtime/infer_control_support.h"
 #include "naim/runtime/infer/runtime/llama_prompt_cache_policy.h"
@@ -85,6 +89,97 @@ std::optional<std::string> OptionalString(const json& value, const char* key) {
     return std::nullopt;
   }
   return value.at(key).get<std::string>();
+}
+
+using GgufMetadata = std::unique_ptr<gguf_context, decltype(&gguf_free)>;
+
+GgufMetadata ReadGgufMetadata(const fs::path& path) {
+  GgufMetadata metadata(
+      gguf_init_from_file(path.c_str(), {.no_alloc = true, .ctx = nullptr}), gguf_free);
+  if (!metadata) {
+    throw std::runtime_error("DFlash2 could not read GGUF metadata from " + path.string());
+  }
+  return metadata;
+}
+
+bool GgufStringIs(const gguf_context* metadata, const char* key, std::string_view expected) {
+  const auto id = gguf_find_key(metadata, key);
+  return id >= 0 && gguf_get_kv_type(metadata, id) == GGUF_TYPE_STRING &&
+         gguf_get_val_str(metadata, id) == expected;
+}
+
+bool GgufUIntIs(const gguf_context* metadata, const char* key, std::uint32_t expected) {
+  const auto id = gguf_find_key(metadata, key);
+  return id >= 0 && gguf_get_kv_type(metadata, id) == GGUF_TYPE_UINT32 &&
+         gguf_get_val_u32(metadata, id) == expected;
+}
+
+void ValidateDflash2Launch(const json& config,
+                           const fs::path& target_path,
+                           const std::vector<std::string>& args) {
+  bool dflash2 = false;
+  std::optional<fs::path> draft_path;
+  bool multiple_drafts = false;
+  for (std::size_t index = 1; index + 1 < args.size(); ++index) {
+    const auto& option = args[index];
+    if (option == "--spec-type") {
+      dflash2 = args[++index] == "draft-dflash2";
+    } else if (option == "-md" || option == "--model-draft" || option == "--spec-draft-model") {
+      multiple_drafts = draft_path.has_value();
+      draft_path = args[++index];
+    }
+  }
+  if (!dflash2) {
+    if (OptionalString(config, "method") == "dflash2") {
+      throw std::runtime_error(
+          "DFlash2 was requested but the llama-server arguments did not enable it");
+    }
+    return;
+  }
+  const fs::path drafts_root("/naim/shared/drafts");
+  if (multiple_drafts || !draft_path || draft_path->parent_path() != drafts_root ||
+      draft_path->extension() != ".gguf") {
+    throw std::runtime_error("DFlash2 requires one GGUF draft in /naim/shared/drafts");
+  }
+  std::error_code error;
+  const auto canonical_draft = fs::canonical(*draft_path, error);
+  if (error || canonical_draft != *draft_path || !fs::is_regular_file(canonical_draft, error)) {
+    throw std::runtime_error("DFlash2 requires a regular GGUF draft without symlinks");
+  }
+
+  const auto target = ReadGgufMetadata(target_path);
+  const auto draft = ReadGgufMetadata(canonical_draft);
+  if (!GgufStringIs(draft.get(), "general.architecture", "dflash") ||
+      gguf_find_tensor(draft.get(), "selector_hidden.weight") < 0 ||
+      gguf_find_tensor(draft.get(), "markov_w1.weight") >= 0) {
+    throw std::runtime_error("Expected a DFlash2 selector GGUF");
+  }
+  if (config.value("draft_family", "") == "muse-glimmer") {
+    if (!GgufStringIs(target.get(), "general.architecture", "muse-glimmer") ||
+        !GgufStringIs(target.get(), "tokenizer.ggml.pre", "llama4") ||
+        !GgufUIntIs(target.get(), "muse-glimmer.embedding_length", 6656) ||
+        !GgufUIntIs(target.get(), "muse-glimmer.block_count", 52) ||
+        !GgufStringIs(draft.get(), "tokenizer.ggml.pre", "llama4") ||
+        !GgufUIntIs(draft.get(), "dflash.embedding_length", 6656) ||
+        !GgufUIntIs(draft.get(), "dflash.block_size", 16) ||
+        gguf_find_key(draft.get(), "dflash.target_feature_tap") >= 0) {
+      throw std::runtime_error("Expected Muse Glimmer 30B and its 16-token DFlash2 draft");
+    }
+    return;
+  }
+  if (!GgufStringIs(target.get(), "general.architecture", "qwen4exp") ||
+      !GgufStringIs(target.get(), "tokenizer.ggml.pre", "qwen4") ||
+      !GgufUIntIs(target.get(), "qwen4exp.embedding_length", 2048) ||
+      !GgufUIntIs(target.get(), "qwen4exp.expert_count", 256)) {
+    throw std::runtime_error("DFlash2 requires a Qwen4-35B-A3B target GGUF");
+  }
+
+  if (!GgufStringIs(draft.get(), "dflash.target_feature_tap", "attn_input") ||
+      !GgufStringIs(draft.get(), "tokenizer.ggml.pre", "qwen4") ||
+      !GgufUIntIs(draft.get(), "dflash.block_size", 8)) {
+    throw std::runtime_error(
+        "DFlash2 requires a Qwen4 draft GGUF with an attention-input tap and block size 8");
+  }
 }
 
 std::string ResolveLlamaServerPath(const RuntimeConfig& config) {
@@ -213,6 +308,7 @@ int LlamaServerRuntime::Run() {
   args.insert(args.end(), prompt_cache_args.begin(), prompt_cache_args.end());
   naim::runtime::ModelAdapter::AdaptLaunchArgs(&args, model_identity);
   naim::runtime::ModelAdapter::AppendSpeculativeLaunchArgs(&args, config_.speculative_config);
+  ValidateDflash2Launch(config_.speculative_config, model_path, args);
   // llama-server writes this message before its end-of-thinking tag when a
   // request reasoning budget is spent.
   if (!config_.reasoning_end_text.empty()) {
@@ -277,6 +373,14 @@ int LlamaServerRuntime::Run() {
     StopServer();
     throw std::runtime_error(
         "timed out waiting for llama-server on 127.0.0.1:" + std::to_string(config_.llama_port));
+  }
+
+  if (config_.llama_gpu_layers > 0) {
+    config_.gpu_device_ids = DiscoverCudaExecutionDevices(child, config_.gpu_backend);
+    if (!config_.gpu_device_ids.empty()) {
+      std::cerr << "[naim-inferctl] physical CUDA devices observed: "
+                << config_.gpu_device_ids.size() << std::endl;
+    }
   }
 
   LocalRuntime runtime(

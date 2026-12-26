@@ -1272,6 +1272,12 @@ void TestManagedInferenceRuntimeReady() {
   ready.target = naim::controller::ControllerEndpointTarget{};
   Expect(policy.IsRuntimeReady(ready),
          "an isolated llama.cpp plane must accept managed inference");
+  auto scoped = ready;
+  scoped.desired_state.inference.enable_prefix_caching = true;
+  scoped.status_payload["user_kv_isolation"] = true;
+  Expect(policy.IsRuntimeReady(scoped), "accept verified per-user llama.cpp KV");
+  scoped.desired_state.inference.runtime_engine = "vllm";
+  Expect(!policy.IsRuntimeReady(scoped), "reject unverified vLLM cache sharing");
   auto vllm = ready;
   vllm.desired_state.inference.runtime_engine = "vllm";
   Expect(policy.IsRuntimeReady(vllm),

@@ -15,16 +15,29 @@ void Check(bool value, const char *message) {
 class Tokenizer final : public naim::runtime::PromptTokenizer {
 public:
   mutable std::vector<json> requests;
+  mutable std::vector<json> template_requests;
+  mutable int property_requests = 0;
+  bool legacy = false;
+  json rendered_tokens = {{"tokens", json::array({1, 23, 45})}};
   json result = {{"count", 100}, {"max_model_len", 4096}};
   json Tokenize(const json &input) const override {
     requests.push_back(input);
+    if (legacy)
+      return input.contains("content") ? rendered_tokens
+                                       : json{{"tokens", json::array()}};
     return result;
   }
-  json ApplyTemplate(const json &) const override {
-    throw std::runtime_error("No template fallback expected");
+  json ApplyTemplate(const json &input) const override {
+    template_requests.push_back(input);
+    if (!legacy)
+      throw std::runtime_error("No template fallback expected");
+    return {{"prompt", "<chat>Точный текст\r\n</chat>"}};
   }
   json Properties() const override {
-    throw std::runtime_error("No property fallback expected");
+    ++property_requests;
+    if (!legacy)
+      throw std::runtime_error("No property fallback expected");
+    return {{"default_generation_settings", {{"n_ctx", 3072}}}};
   }
 };
 json Payload() {
@@ -99,6 +112,50 @@ int prompt_token_budget_tests() {
             tokenizer.requests.empty(),
         "Disabled legacy preparation leaked an internal field or called the "
         "tokenizer");
+  Tokenizer legacy;
+  legacy.legacy = true;
+  const naim::runtime::PromptTokenBudget legacy_budget(legacy);
+  const json chat_input{{"messages", payload.at("messages")},
+                        {"tools", payload.at("tools")},
+                        {"add_generation_prompt", false}};
+  std::atomic<bool> render_first{false};
+  const auto counted = legacy_budget.Measure(chat_input, 0, &render_first);
+  Check(counted.count == 3 && counted.model_context == 3072 &&
+            legacy.requests.size() == 2 &&
+            legacy.requests.front() == chat_input &&
+            legacy.template_requests == std::vector<json>{chat_input} &&
+            legacy.requests.back() ==
+                json{{"content", "<chat>Точный текст\r\n</chat>"},
+                     {"add_special", true}, {"parse_special", true}} &&
+            legacy.property_requests == 1,
+        "Worker measurement changed the legacy rendered prompt or guessed its context");
+
+  Check(render_first.load(), "A successful empty probe should select rendered input");
+  auto different = chat_input;
+  different["messages"][0]["content"] = "Updated message";
+  legacy.rendered_tokens = {{"tokens", json::array({8, 9})}};
+  const auto next = legacy_budget.Measure(different, 0, &render_first);
+  Check(next.count == 2 && legacy.requests.size() == 3 &&
+            legacy.template_requests.back() == different && legacy.property_requests == 2,
+        "Reuse the capability only, never a count, context or prompt");
+  Tokenizer worker_reply;
+  worker_reply.result = {{"count", counted.count},
+                         {"max_model_len", counted.model_context}};
+  const auto compact = naim::runtime::PromptTokenBudget(worker_reply).Inspect(payload);
+  Check(compact.at("details").at("prompt_tokens") == counted.count &&
+            compact.at("details").at("max_model_len") == counted.model_context &&
+            worker_reply.requests.size() == 1 &&
+            worker_reply.template_requests.empty() && worker_reply.property_requests == 0,
+        "A worker measurement did not finish in one upstream request");
+  legacy.rendered_tokens = {{"tokens", json::array({1, "invalid"})}};
+  unavailable = false;
+  try {
+    (void)legacy_budget.Measure(chat_input, 0, &render_first);
+  } catch (const naim::runtime::PromptTokenBudgetError &error) {
+    unavailable = error.status_code == 503 &&
+                  error.payload.at("error").at("code") == "token_count_unavailable";
+  }
+  Check(unavailable, "A malformed legacy result supplied a token count");
   std::cout << "Prompt budget inspection passed; no model generation\n";
   return 0;
 }

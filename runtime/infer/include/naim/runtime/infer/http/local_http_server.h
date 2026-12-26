@@ -1,7 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <exception>
+#include <mutex>
+#include <set>
 #include <optional>
 #include <string>
 #include <thread>
@@ -32,7 +35,8 @@ class LocalHttpServer final {
       LlamaLibraryEngine* engine,
       const InferSignalService& signal_service,
       bool dynamic_upstream = false,
-      std::optional<UpstreamTarget> upstream = std::nullopt);
+      std::optional<UpstreamTarget> upstream = std::nullopt,
+      bool llama_server_worker = false);
   ~LocalHttpServer();
 
   LocalHttpServer(const LocalHttpServer&) = delete;
@@ -55,9 +59,17 @@ class LocalHttpServer final {
   const InferSignalService& signal_service_;
   bool dynamic_upstream_ = false;
   std::optional<UpstreamTarget> upstream_;
+  bool llama_server_worker_ = false;
+  std::atomic<bool> render_first_{false};
   std::thread worker_;
   std::atomic<bool> running_{false};
   naim::core::ActiveConnectionLimiter connection_limiter_{64};
+  // A queued request can outlive the accept loop. Drain replica clients
+  // before the admission queue and routing records are destroyed.
+  std::mutex clients_mutex_;
+  std::condition_variable clients_done_;
+  std::set<int> clients_;
+  PrefillAdmission admission_;
   ReplicaAffinityRouter affinity_router_;
   int listen_fd_ = -1;
 };

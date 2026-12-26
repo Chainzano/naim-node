@@ -1,4 +1,5 @@
 #include "naim/control/interaction/interaction_service.h"
+#include "naim/control/interaction/interaction_kv_scope.h"
 #include "naim/control/interaction/interaction_runtime_support_service.h"
 #include "naim/control/telemetry/telemetry_live_store.h"
 #include "naim/runtime/infer_runtime_config.h"
@@ -9,6 +10,7 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -510,6 +512,45 @@ naim::RuntimeStatus RuntimeFromDesiredState(
   return runtime;
 }
 
+// A co-located gateway can publish its status directly without hostd.
+// Only the operator selects the file. Never use a request or a plane path.
+void LoadLocalGatewayStatus(const naim::DesiredState& state,
+                            const std::string& instance,
+                            std::optional<naim::RuntimeStatus>& status) {
+  const char* path = std::getenv("NAIM_CONTROLLER_LOCAL_GATEWAY_STATUS");
+  if (!path || *path != '/' || state.inference.runtime_engine != "llama.cpp" ||
+      !state.bootstrap_model || state.gateway.listen_host != "127.0.0.1") {
+    return;
+  }
+  const auto gateway = std::find_if(
+      state.instances.begin(), state.instances.end(), [&](const auto& spec) {
+        return spec.role == naim::InstanceRole::Infer && spec.name == instance &&
+               spec.node_name == state.inference.primary_infer_node &&
+               spec.plane_name == state.plane_name;
+      });
+  if (gateway == state.instances.end()) return;
+  const auto expected = static_cast<int>(naim::InferReplicaUpstreams(*gateway).size());
+  if (expected == 0) return;
+  // Leave the normal freshness and replica-count checks in the resolver.
+  auto configured = RuntimeFromDesiredState(state, instance);
+  std::optional<naim::RuntimeStatus> report;
+  try {
+    report = naim::LoadRuntimeStatusJson(path);
+  } catch (const std::exception&) {
+    return;
+  }
+  if (report && report->plane_name == state.plane_name &&
+      report->instance_name == instance && report->instance_role == "infer" &&
+      report->node_name == state.inference.primary_infer_node &&
+      report->runtime_backend == "llama-gateway" &&
+      report->gateway_listen == configured.gateway_listen &&
+      report->active_model_id == configured.active_model_id &&
+      report->active_served_model_name == configured.active_served_model_name &&
+      report->replica_health_managed && report->replica_groups_expected == expected) {
+    status = std::move(report);
+  }
+}
+
 void RefreshReplicaHealth(const TelemetryLiveStore& telemetry,
                           const naim::DesiredState& desired_state,
                           const std::string& infer_instance_name,
@@ -802,14 +843,15 @@ InteractionRequestValidator::ValidateAndNormalizeRequest(
     };
   }
 
+  auto payload = original_payload;
+  RemoveInteractionKvScope(payload);
   try {
-    ProvidedContextPolicy{}.Validate(original_payload);
+    ProvidedContextPolicy{}.Validate(payload);
   } catch (const std::invalid_argument &error) {
     return InteractionValidationError{"invalid_context_mode", error.what(),
                                       false, nlohmann::json::object()};
   }
-  nlohmann::json payload = original_payload;
-  context->original_payload = original_payload;
+  context->original_payload = payload;
   std::string unsupported_field;
   if (request_contract_support.PayloadContainsUnsupportedInteractionField(
           payload, &unsupported_field)) {
@@ -3288,6 +3330,9 @@ PlaneInteractionResolution InteractionPlaneResolver::Resolve(
         resolution.runtime_status = observed_runtime;
       }
     }
+    if (!resolution.observation && infer_instance_name_opt && nodes_.Contains(primary_node)) {
+      LoadLocalGatewayStatus(*desired_state, *infer_instance_name_opt, resolution.runtime_status);
+    }
     if (telemetry_ && infer_instance_name_opt) {
       RefreshReplicaHealth(*telemetry_, *desired_state, *infer_instance_name_opt,
                            resolution.runtime_status);
@@ -3639,6 +3684,8 @@ PlaneInteractionResolution InteractionPlaneResolver::Resolve(
       {"data_parallel_lb_mode", desired_state->inference.data_parallel_lb_mode},
       {"worker_group_expected", expected_worker_members},
       {"worker_group_ready", ready_worker_members},
+      {"user_kv_isolation", resolution.runtime_status.has_value() &&
+                                resolution.runtime_status->user_kv_isolation},
       {"replica_groups_expected", expected_replica_groups},
       {"replica_groups_ready", ready_replica_groups},
       {"replica_groups_degraded", degraded_replica_groups},

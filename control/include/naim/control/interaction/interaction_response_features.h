@@ -1,6 +1,7 @@
 #pragma once
 
 #include "naim/control/interaction/interaction_types.h"
+#include "naim/control/interaction/interaction_model_identity_builder.h"
 #include "naim/security/crypto_utils.h"
 #include "naim/state/state_json_settings_codecs.h"
 
@@ -62,10 +63,13 @@ inline nlohmann::json ResponseFeatures(const PlaneInteractionResolution &r) {
   };
   auto thinking = feature(settings.thinking_enabled, thinking_supported,
                           "reasoning_parser_required");
-  // Inkling 2 has no thinking off level: reasoning_effort none still opens a
-  // thinking block. The plane switch only selects the lowest effort.
+  // Inkling and Muse still reason at the lowest template effort. This does
+  // not grant permission to return reasoning text or summaries.
   if (!settings.thinking_enabled &&
-      r.desired_state.inference.reasoning_parser == "inkling") {
+      (r.desired_state.inference.reasoning_parser == "inkling" ||
+       runtime::ModelAdapter::DetectFamily(
+           InteractionModelIdentityBuilder{}.BuildStatusPreferred(r)) ==
+           runtime::ModelFamily::MuseGlimmer)) {
     thinking["effective"] = true;
     thinking["reason"] = "model_minimum_reasoning";
   }

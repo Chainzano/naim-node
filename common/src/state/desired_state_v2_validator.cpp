@@ -1,5 +1,6 @@
 #include "naim/state/desired_state_v2_validator.h"
 
+#include "naim/runtime/draft_policy.h"
 #include "naim/state/desired_state_v2_model_members.h"
 #include "naim/state/plane_field_checks.h"
 #include "naim/state/plane_service_name.h"
@@ -1230,16 +1231,14 @@ void DesiredStateV2Validator::ValidateRuntime() const {
           "desired-state v2 runtime.speculative_config is supported only for vLLM and "
           "llama.cpp");
     }
-    if (!speculative.empty()) {
+    if (llama_server && !speculative.empty()) {
+      naim::runtime::ValidateDraftConfig(speculative);
+    } else if (!speculative.empty()) {
       const auto method = speculative.value("method", std::string{});
       const auto token_count = speculative.value("num_speculative_tokens", nlohmann::json(0));
       if (method.empty() || !token_count.is_number_integer() || token_count.get<int>() < 1) {
         throw std::runtime_error(
             "desired-state v2 runtime.speculative_config requires method and positive num_speculative_tokens");
-      }
-      if (llama_server && method != "mtp") {
-        throw std::runtime_error(
-            "desired-state v2 llama.cpp runtime.speculative_config supports only method mtp");
       }
     }
   }
@@ -1656,11 +1655,20 @@ void DesiredStateV2Validator::ValidateInfer() const {
           "desired-state v2 llm planes require infer.replicas for llama replica-parallel layout");
     }
   }
+  const bool auto_draft =
+      engine == "llama.cpp" && runtime.contains("speculative_config") &&
+      runtime.at("speculative_config").value("method", std::string{}) == "auto";
   if (!value_.contains("infer")) {
+    if (auto_draft) {
+      throw std::runtime_error("desired-state v2 llama.cpp auto drafting requires infer");
+    }
     return;
   }
   RequireObject("infer");
   const auto& infer = value_.at("infer");
+  if (auto_draft && !infer.contains("replicas")) {
+    throw std::runtime_error("desired-state v2 llama.cpp auto drafting requires infer.replicas");
+  }
   if (infer.contains("replicas")) {
     if (!infer.at("replicas").is_number_integer() || infer.at("replicas").get<int>() <= 0) {
       throw std::runtime_error("desired-state v2 infer.replicas must be a positive integer");
@@ -1669,6 +1677,19 @@ void DesiredStateV2Validator::ValidateInfer() const {
     const int replicas = infer.at("replicas").get<int>();
     if (engine != "llama.cpp") {
       throw std::runtime_error("desired-state v2 infer.replicas requires llama.cpp");
+    }
+    if (auto_draft) {
+      const auto& profiles = runtime.at("speculative_config").at("replica_profiles");
+      if (replicas < 2 || profiles.size() != static_cast<std::size_t>(replicas)) {
+        throw std::runtime_error(
+            "desired-state v2 llama.cpp auto drafting requires at least two infer.replicas "
+            "and one replica_profiles entry for each replica");
+      }
+      if (infer.contains("env") && infer.at("env").contains("NAIM_REPLICA_UPSTREAMS")) {
+        throw std::runtime_error(
+            "desired-state v2 llama.cpp auto drafting does not accept "
+            "infer.env.NAIM_REPLICA_UPSTREAMS");
+      }
     }
     if (workers % replicas != 0) {
       throw std::runtime_error(

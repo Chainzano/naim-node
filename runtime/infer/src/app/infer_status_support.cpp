@@ -230,6 +230,7 @@ naim::RuntimeStatus BuildRuntimeStatus(
   status.data_parallel_lb_mode = topology.data_parallel_lb_mode;
   status.data_parallel_size = topology.data_parallel_size;
   status.data_parallel_size_local_max = topology.data_parallel_size_local_max;
+  status.user_kv_isolation = config.user_kv_slots != nullptr;
   status.replica_groups_expected = topology.replica_groups_expected;
   status.replica_groups_ready = topology.replica_groups_ready;
   status.replica_groups_degraded = topology.replica_groups_degraded;

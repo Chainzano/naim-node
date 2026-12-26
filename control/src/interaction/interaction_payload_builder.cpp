@@ -1,4 +1,5 @@
 #include "naim/control/interaction/interaction_payload_builder.h"
+#include "naim/control/interaction/interaction_kv_scope.h"
 #include "naim/control/interaction/provided_context_policy.h"
 
 #include <algorithm>
@@ -88,6 +89,8 @@ std::string BuildInteractionUpstreamBodyPayload(
     bool force_stream,
     const ResolvedInteractionPolicy& resolved_policy,
     bool structured_output_json) {
+  ApplyInteractionKvScope(payload, resolution.desired_state, resolution.request_kv_scope,
+                          resolution.request_kv_proof);
   const auto& policy = resolved_policy.policy;
   const bool thinking_enabled =
       InteractionThinkingEnabled(resolution.desired_state);

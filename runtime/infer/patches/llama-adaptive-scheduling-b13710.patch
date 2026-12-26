@@ -1,0 +1,1967 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,5 +1,9 @@
+ #include "server-context.h"
++#include "server-adaptive-scheduling.h"
+ #include <atomic>
++#if defined(__linux__)
++#include <dlfcn.h>
++#endif
+ #include <thread>
+ #include "base64.hpp"
+ #include "server-chat.h"
+@@ -26,13 +30,16 @@
+ #include "base64.hpp"
+ 
+ #include <algorithm>
++#include <charconv>
+ #include <cstddef>
++#include <cstdlib>
+ #include <cinttypes>
+ #include <deque>
+ #include <exception>
+ #include <memory>
+ #include <filesystem>
+ #include <random>
++#include <string_view>
+ #include <utility>
+ #include <fstream>
+ 
+@@ -378,6 +385,10 @@
+     std::vector<int32_t> spec_i_batch;
+     common_prompt_checkpoint spec_ckpt;
+     bool spec_is_replay = false;
++    server_adaptive_draft adaptive_draft;
++    server_adaptive_verify adaptive_verify;
++    unsigned burst_prefill_wait = 0;
++    int64_t prefill_since = -1;
+     std::mt19937 spec_synth_rng;
+ 
+     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
+@@ -528,6 +539,10 @@
+         SLT_DBG(*this, "%s", "\n");
+ 
+         spec_is_replay = false;
++        adaptive_draft = {};
++        adaptive_verify = {};
++        burst_prefill_wait = 0;
++        prefill_since = -1;
+ 
+         last_nl_pos    = 0;
+         generated      = {};
+@@ -1106,10 +1121,91 @@
+             llama_n_batch(slot.ctx_tgt), &new_n_past, slot.spec ? cb : nullptr, &data);
+ }
+ 
+-//
+-// server_context_impl (private implementation)
+-//
++// Only use a single visible CUDA device. CUDA ordinals can be remapped.
++class server_gpu_load {
++public:
++    server_gpu_load() = default;
++    server_gpu_load(const server_gpu_load &) = delete;
++    server_gpu_load & operator=(const server_gpu_load &) = delete;
++
++#if defined(__linux__)
++    ~server_gpu_load() {
++        if (initialized) {
++            shutdown_nvml();
++        }
++        if (lib) {
++            dlclose(lib);
++        }
++    }
+ 
++    int mhz() const { return sm_mhz; }
++    int read(int64_t now, bool with_clock) {
++        if (now < next_read) {
++            return busy;
++        }
++        next_read = now + 100000;
++        if (!attempted) {
++            attempted = true;
++            open_device();
++        }
++        unsigned frequency = 0;
++        // NVML_CLOCK_SM = 1.
++        sm_mhz = with_clock && device && clock_info && clock_info(device, 1, &frequency) == 0 ? int(frequency) : 0;
++        utilization_t value = {};
++        busy = device && utilization(device, &value) == 0 && value.gpu <= 100 ? int(value.gpu) : -1;
++        return busy;
++    }
++
++private:
++    // NVML ABI. Resolve optional symbols at runtime for builds without the CUDA SDK.
++    struct utilization_t { unsigned gpu, memory; };
++    void * lib = nullptr;
++    void * device = nullptr;
++    int (*shutdown_nvml)() = nullptr;
++    int (*utilization)(void *, utilization_t *) = nullptr;
++    bool attempted = false;
++    bool initialized = false;
++    int64_t next_read = 0;
++    int busy = -1;
++    int sm_mhz = 0;
++    int (*clock_info)(void *, unsigned, unsigned *) = nullptr;
++
++    void open_device() {
++        const char * pci = nullptr;
++        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++            auto dev = ggml_backend_dev_get(i);
++            if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
++                continue;
++            }
++            ggml_backend_dev_props props = {};
++            ggml_backend_dev_get_props(dev, &props);
++            if (pci || !props.device_id || std::string_view(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev))) != "CUDA") {
++                return;
++            }
++            pci = props.device_id;
++        }
++        if (!pci || !(lib = dlopen("libnvidia-ml.so.1", RTLD_LOCAL | RTLD_LAZY))) {
++            return;
++        }
++        auto init = reinterpret_cast<int (*)()>(dlsym(lib, "nvmlInit_v2"));
++        auto lookup = reinterpret_cast<int (*)(const char *, void **)>(dlsym(lib, "nvmlDeviceGetHandleByPciBusId_v2"));
++        shutdown_nvml = reinterpret_cast<decltype(shutdown_nvml)>(dlsym(lib, "nvmlShutdown"));
++        clock_info = reinterpret_cast<decltype(clock_info)>(dlsym(lib, "nvmlDeviceGetClockInfo"));
++        utilization = reinterpret_cast<decltype(utilization)>(dlsym(lib, "nvmlDeviceGetUtilizationRates"));
++        if (init && lookup && shutdown_nvml && utilization && init() == 0) {
++            initialized = true;
++            if (lookup(pci, &device) != 0) {
++                device = nullptr;
++            }
++        }
++    }
++#else
++    int mhz() const { return 0; }
++    int read(int64_t, bool) { return -1; }
++#endif
++};
++
++// server_context_impl (private implementation)
+ struct server_context_impl {
+     friend struct server_context;
+ 
+@@ -1219,6 +1315,122 @@
+ 
+     int n_empty_consecutive = 0;
+ 
++    static bool env_enabled(const char * name) {
++        const auto * value = std::getenv(name);
++        return value != nullptr && std::string_view(value) == "1";
++    }
++
++    server_gpu_load gpu_load;
++    server_batch_rate batch_rate;
++    server_prefill_time prefill_time;
++    server_prefill_window prefill_window;
++    bool time_batch_eligible = false;
++    const bool time_prefill_enabled = env_enabled("NAIM_LLAMA_TIME_PREFILL");
++    bool rate_pending = false;
++    bool rate_eligible = false;
++    const bool rate_enabled = env_enabled("NAIM_LLAMA_BATCH_RATE");
++    const int rate_target_ms = rate_enabled ? env_quota("NAIM_LLAMA_BATCH_TARGET_MS", 750, 60000) : 750;
++    const bool gpu_load_enabled = rate_enabled || env_enabled("NAIM_LLAMA_GPU_LOAD_PREFILL");
++    const bool adaptive_prefill_enabled = env_enabled("NAIM_LLAMA_ADAPTIVE_PREFILL");
++    const bool adaptive_draft_enabled = env_enabled("NAIM_LLAMA_ADAPTIVE_DRAFT");
++    const bool adaptive_verify_enabled = env_enabled("NAIM_LLAMA_ADAPTIVE_VERIFY");
++    const bool first_slice_enabled = env_enabled("NAIM_LLAMA_FIRST_SLICE");
++    const int first_slice_rows = first_slice_enabled ? env_quota("NAIM_LLAMA_FIRST_SLICE_ROWS", 128, INT32_MAX) : 128;
++    const bool fair_prefill_enabled = env_enabled("NAIM_LLAMA_FAIR_PREFILL");
++    const bool burst_prefill_enabled = env_enabled("NAIM_LLAMA_BURST_PREFILL");
++    const bool one_pass_prefill_enabled = env_enabled("NAIM_LLAMA_ONE_PASS_PREFILL");
++    const bool lazy_spec_snapshot_enabled = env_enabled("NAIM_LLAMA_LAZY_SPEC_SNAPSHOT");
++    const bool phased_prefill_enabled = env_enabled("NAIM_LLAMA_PHASED_PREFILL");
++
++    static int env_quota(const char * name, int fallback, int maximum) {
++        const auto * env = std::getenv(name);
++        if (!env) {
++            return fallback;
++        }
++        const std::string_view value(env);
++        int parsed = 0;
++        const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
++        if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || parsed < 1 || parsed > maximum) {
++            SRV_WRN("invalid %s, using %d\n", name, fallback);
++            return fallback;
++        }
++        return parsed;
++    }
++
++    const int phased_prefill_tokens = phased_prefill_enabled
++        ? env_quota("NAIM_LLAMA_PHASE_PREFILL_TOKENS", 2048, INT32_MAX) : 2048;
++    const unsigned phased_prefill_steps = phased_prefill_enabled
++        ? env_quota("NAIM_LLAMA_PHASE_PREFILL_STEPS", 1, 16) : 1;
++    const unsigned phased_decode_steps = phased_prefill_enabled
++        ? env_quota("NAIM_LLAMA_PHASE_DECODE_STEPS", 2, 16) : 2;
++    const int phased_min_prompt_tokens = phased_prefill_enabled
++        ? env_quota("NAIM_LLAMA_PHASE_MIN_PROMPT_TOKENS", 512, INT32_MAX) : 512;
++    const int32_t one_pass_tail_limit = one_pass_prefill_enabled
++        ? env_quota("NAIM_LLAMA_ONE_PASS_PREFILL_TAIL", 512, INT32_MAX) : 512;
++    const std::size_t verify_max = env_quota("NAIM_LLAMA_VERIFY_MAX", 0, INT32_MAX);
++    const server_adaptive_verify_config adaptive_verify_config = adaptive_verify_enabled ?
++        server_adaptive_verify_config {
++            static_cast<std::size_t>(env_quota("NAIM_LLAMA_ADAPTIVE_VERIFY_WARMUP", 12, server_adaptive_verify::history_capacity)),
++            static_cast<std::size_t>(env_quota("NAIM_LLAMA_ADAPTIVE_VERIFY_MIN", 8, 1024)),
++            static_cast<std::size_t>(env_quota("NAIM_LLAMA_ADAPTIVE_VERIFY_MARGIN", 3, 256)),
++            static_cast<std::size_t>(env_quota("NAIM_LLAMA_ADAPTIVE_VERIFY_MAX_TRIM_PCT", 33, 75)),
++            static_cast<std::size_t>(env_quota("NAIM_LLAMA_ADAPTIVE_VERIFY_PROBE", 8, 128)),
++        } : server_adaptive_verify_config {};
++    server_phase_schedule phase_schedule;
++    server_phase_wave phase_wave;
++
++    struct {
++        uint64_t verify_steps = 0;
++        uint64_t replay_steps = 0;
++        uint64_t rollback_steps = 0;
++        uint64_t draft_tokens = 0;
++        uint64_t accepted_tokens = 0;
++        uint64_t snapshots_saved = 0;
++        uint64_t snapshots_skipped = 0;
++        uint64_t proposed_tokens = 0;
++        uint64_t verify_rows = 0;
++        uint64_t rows_cut = 0;
++        uint64_t shortened_steps = 0;
++        uint64_t target_verify_batches = 0;
++        int64_t draft_us = 0;
++        int64_t target_us = 0;
++        int64_t verify_us = 0;
++        int64_t rollback_us = 0;
++    } spec_wave;
++
++    struct {
++        uint64_t skipped_tail_cuts = 0;
++        uint64_t tail_anchors = 0;
++        uint64_t inspected = 0;
++        uint64_t checkpoint_disabled = 0;
++        uint64_t incompatible = 0;
++        uint64_t recurrent_window = 0;
++        uint64_t no_prefix = 0;
++        uint64_t long_tail = 0;
++        uint64_t no_room = 0;
++        uint64_t short_final = 0;
++        uint64_t anchor_ready = 0;
++        std::array<uint64_t, static_cast<std::size_t>(server_prompt_anchor::count)> target {};
++        std::array<uint64_t, static_cast<std::size_t>(server_prompt_anchor::count)> draft {};
++    } one_pass_wave;
++
++    struct account_time {
++        int64_t * total;
++        int64_t start;
++        explicit account_time(int64_t * total) : total(total), start(total ? ggml_time_us() : 0) {}
++        ~account_time() { stop(); }
++
++        void stop() {
++            if (total) {
++                *total += ggml_time_us() - start;
++                total = nullptr;
++            }
++        }
++    };
++    server_batch_phase batch_phase = server_batch_phase::mixed;
++    const bool phase_timings_enabled = env_enabled("NAIM_LLAMA_PHASE_TIMINGS");
++    std::size_t next_prefill_slot = 0;
++
+     // KV preemption: number of released slots, a paused request retries only after this changes
+     uint64_t n_slot_release = 0;
+ 
+@@ -1330,6 +1542,12 @@
+     // load the model and initialize llama_context
+     // this may also be called to resume from sleeping state
+     bool load_model(common_params & params) {
++        batch_rate = {};
++        prefill_time = {};
++        prefill_window = {};
++        time_batch_eligible = false;
++        rate_pending = false;
++        rate_eligible = false;
+         load_progress_data load_progress_text  (this, "text_model");
+         load_progress_data load_progress_mmproj(this, "mmproj_model");
+         load_progress_data load_progress_spec  (this, "spec_model");
+@@ -1766,6 +1984,11 @@
+             }
+         }
+ 
++        if (phased_prefill_enabled) {
++            SRV_INF("NAIM phased prefill: rows=%d, prefill steps=%u, decode steps=%u, minimum prompt rows=%d\n",
++                    phased_prefill_tokens, phased_prefill_steps, phased_decode_steps, phased_min_prompt_tokens);
++        }
++
+         // the update_slots() logic will always submit a maximum of n_batch or n_parallel tokens
+         // note that n_batch can be > n_ctx (e.g. for non-causal attention models such as BERT where the KV cache is not used)
+         {
+@@ -2204,6 +2427,9 @@
+     }
+ 
+     bool launch_slot_with_task(server_slot & slot, server_task && task) {
++        if (task.t_naim_enqueued > 0) {
++            task.t_naim_launched = ggml_time_us();
++        }
+         auto task_loras = get_task_lora(task);
+ 
+         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
+@@ -2732,6 +2958,11 @@
+ 
+         res->generation_params = slot.task->params; // copy the parameters
+ 
++        if (slot.task->t_naim_enqueued > 0) {
++            res->stats.t_naim_enqueued = slot.task->t_naim_enqueued;
++            res->stats.t_naim_launched = slot.task->t_naim_launched;
++            res->stats.t_naim_result_ready = ggml_time_us();
++        }
+         queue_results.send(std::move(res));
+     }
+ 
+@@ -3744,9 +3975,10 @@
+         return true;
+     }
+ 
+-    void iterate(std::vector<server_slot> & slots, std::function<void(server_slot &)> callback) {
++    void iterate(std::vector<server_slot> & slots, std::function<void(server_slot &)> callback, std::size_t start = 0) {
+         for (int pass = 0; pass < 2; ++pass) {
+-            for (auto & slot : slots) {
++            for (std::size_t i = 0; i < slots.size(); ++i) {
++                auto & slot = slots[(start + i) % slots.size()];
+                 const bool is_child = slot.is_processing() && slot.task->is_child();
+                 if (is_child != (pass == 1)) {
+                     continue;
+@@ -3908,6 +4140,8 @@
+                 SRV_TRC("%s", "all slots are idle\n");
+ 
+                 metrics_flush_idle();
++                log_phase_wave();
++                log_spec_and_prefill_waves();
+ 
+                 return; // skip further processing
+ 
+@@ -3968,6 +4202,7 @@
+             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
+         }
+ 
++        bool phase_progress = false;
+         int32_t off_next = 0;
+         int32_t n_batch = llama_n_batch(ctx_tgt);
+         for (int32_t off = 0; off < batch.size(); off = off_next) {
+@@ -4001,12 +4236,79 @@
+             try {
+                 scoped_timer t(t_post_decode, n_post_decode);
+                 post_decode(n_tokens, off);
++                phase_progress = true;
+             } catch (const std::exception & e) {
+                 SRV_ERR("post_decode() failed: %s\n", e.what());
+                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
+                 break; // stop any further processing
+             }
+         }
++        if (phased_prefill_enabled) {
++            phase_schedule.finish(batch_phase, phase_progress, phased_prefill_steps, phased_decode_steps);
++            if (phase_timings_enabled) {
++                phase_wave.note_step(batch_phase, phase_progress);
++            }
++        }
++    }
++
++    void log_phase_wave() {
++        if (phase_wave.updates == 0) {
++            return;
++        }
++        SRV_INF("NAIM phase wave: prefill_steps=%" PRIu64 " decode_steps=%" PRIu64 " mixed_steps=%" PRIu64
++                " stalled=%" PRIu64 " eligible=%" PRIu64 " backend=%" PRIu64 " incompatible=%" PRIu64
++                " replay=%" PRIu64 " draft_indices=%" PRIu64 " decode_index=%" PRIu64
++                " no_overlap=%" PRIu64 " short_prefill=%" PRIu64 "\n",
++                phase_wave.step_count(server_batch_phase::prefill),
++                phase_wave.step_count(server_batch_phase::decode),
++                phase_wave.step_count(server_batch_phase::mixed),
++                phase_wave.stalled,
++                phase_wave.work_count(server_phase_work::eligible),
++                phase_wave.work_count(server_phase_work::backend),
++                phase_wave.work_count(server_phase_work::incompatible),
++                phase_wave.work_count(server_phase_work::replay),
++                phase_wave.work_count(server_phase_work::draft_indices),
++                phase_wave.work_count(server_phase_work::decode_index),
++                phase_wave.work_count(server_phase_work::no_overlap),
++                phase_wave.work_count(server_phase_work::short_prefill));
++        phase_wave = {};
++    }
++
++    void log_spec_and_prefill_waves() {
++        if (spec_wave.verify_steps > 0) {
++            SRV_INF("NAIM spec wave: verify_steps=%" PRIu64 " replay_steps=%" PRIu64 " rollback_steps=%" PRIu64
++                    " draft_tokens=%" PRIu64 " accepted_tokens=%" PRIu64 " saved=%" PRIu64 " skipped=%" PRIu64
++                    " proposed_tokens=%" PRIu64 " verify_rows=%" PRIu64 " rows_cut=%" PRIu64
++                    " shortened_steps=%" PRIu64 " target_verify_batches=%" PRIu64
++                    " verify_ms=%.3f rollback_ms=%.3f draft_ms=%.3f target_ms=%.3f\n",
++                    spec_wave.verify_steps, spec_wave.replay_steps, spec_wave.rollback_steps,
++                    spec_wave.draft_tokens, spec_wave.accepted_tokens,
++                    spec_wave.snapshots_saved, spec_wave.snapshots_skipped,
++                    spec_wave.proposed_tokens, spec_wave.verify_rows, spec_wave.rows_cut,
++                    spec_wave.shortened_steps, spec_wave.target_verify_batches,
++                    spec_wave.verify_us / 1000.0, spec_wave.rollback_us / 1000.0,
++                    spec_wave.draft_us / 1000.0, spec_wave.target_us / 1000.0);
++            spec_wave = {};
++        }
++        if (one_pass_wave.inspected > 0) {
++            const auto idx = [](server_prompt_anchor status) { return static_cast<std::size_t>(status); };
++            SRV_INF("NAIM prefill wave: skipped_tail_cuts=%" PRIu64 " tail_anchors=%" PRIu64
++                    " inspected=%" PRIu64 " checkpoint_disabled=%" PRIu64 " incompatible=%" PRIu64
++                    " target_swa=%d draft_swa=%d recurrent_window=%" PRIu64
++                    " no_prefix=%" PRIu64 " long_tail=%" PRIu64 " no_room=%" PRIu64 " short_final=%" PRIu64
++                    " target_missing=%" PRIu64 " target_position=%" PRIu64 " target_window=%" PRIu64
++                    " draft_missing=%" PRIu64 " draft_position=%" PRIu64 " draft_window=%" PRIu64
++                    " can_create_anchor=%" PRIu64 " has_anchor=%" PRIu64 "\n",
++                    one_pass_wave.skipped_tail_cuts, one_pass_wave.tail_anchors,
++                    one_pass_wave.inspected, one_pass_wave.checkpoint_disabled, one_pass_wave.incompatible,
++                    n_swa, model_dft ? llama_model_n_swa(model_dft) : 0, one_pass_wave.recurrent_window,
++                    one_pass_wave.no_prefix, one_pass_wave.long_tail, one_pass_wave.no_room, one_pass_wave.short_final,
++                    one_pass_wave.target[idx(server_prompt_anchor::missing)], one_pass_wave.target[idx(server_prompt_anchor::position)],
++                    one_pass_wave.target[idx(server_prompt_anchor::window)], one_pass_wave.draft[idx(server_prompt_anchor::missing)],
++                    one_pass_wave.draft[idx(server_prompt_anchor::position)], one_pass_wave.draft[idx(server_prompt_anchor::window)],
++                    one_pass_wave.draft[idx(server_prompt_anchor::ready)], one_pass_wave.anchor_ready);
++            one_pass_wave = {};
++        }
+     }
+ 
+     // realtime conversations (SERVER_TASK_TYPE_REALTIME) drive their own decode loop, see server_realtime_slot
+@@ -4099,6 +4401,142 @@
+         });
+     }
+ 
++    server_prompt_tail_plan plan_one_pass_prefill(
++            const server_slot & slot, bool do_checkpoint, int32_t room, int32_t last_user_pos) {
++        if (!one_pass_prefill_enabled) {
++            return {};
++        }
++        const auto count = [&](uint64_t & counter) {
++            if (phase_timings_enabled) {
++                ++counter;
++            }
++        };
++        count(one_pass_wave.inspected);
++        if (!do_checkpoint) {
++            count(one_pass_wave.checkpoint_disabled);
++            return {};
++        }
++        if (mctx || is_enc_dec || use_mixed_batch() || !slot.can_split() || slot.task->tokens.has_mtmd ||
++                slot.task->is_parent() || slot.task->is_child() || slot.n_tokens_split >= 0 ||
++                lora_all_alora(slot.lora) || slot.shares_cells) {
++            count(one_pass_wave.incompatible);
++            return {};
++        }
++
++        const int32_t draft_swa = model_dft ? llama_model_n_swa(model_dft) : 0;
++        if ((n_swa > 0 && n_swa_reuse == 0) ||
++                (draft_swa > 0 && (llama_model_is_recurrent(model_dft) || llama_model_is_hybrid(model_dft)))) {
++            // A recurrent state's minimum position does not describe the attention window.
++            count(one_pass_wave.recurrent_window);
++            return {};
++        }
++
++        const int32_t start = slot.prompt.n_tokens();
++        const int32_t total = slot.task->n_tokens();
++        // Keep boundaries for sliding caches until their live windows can be checked.
++        const int32_t user_ahead = n_swa == 0 && draft_swa == 0 ? last_user_pos : -1;
++        const auto fallback = server_plan_prompt_tail(total, start, user_ahead, room, one_pass_tail_limit, false, false);
++        if (start <= 0) {
++            count(one_pass_wave.no_prefix);
++            return fallback;
++        }
++        const int32_t tail = total - start;
++        if (tail > one_pass_tail_limit) {
++            count(one_pass_wave.long_tail);
++            return fallback;
++        }
++        if (tail > room) {
++            count(one_pass_wave.no_room);
++            return fallback;
++        }
++        if (tail <= 4) {
++            count(one_pass_wave.short_final);
++            return fallback;
++        }
++
++        const auto pos_next = slot.prompt.tokens.pos_next();
++        if (n_swa == 0 && draft_swa == 0 &&
++                std::any_of(slot.prompt.checkpoints.rbegin(), slot.prompt.checkpoints.rend(),
++                    [&](const auto & checkpoint) {
++                        return checkpoint->id_task == slot.task->id && !checkpoint->empty() &&
++                            (!ctx_dft || !checkpoint->data_dft.empty()) &&
++                            checkpoint->n_tokens > 0 && checkpoint->n_tokens <= start &&
++                            total - checkpoint->n_tokens <= one_pass_tail_limit &&
++                            checkpoint->pos_min >= 0 && checkpoint->pos_max < pos_next;
++                    })) {
++            count(one_pass_wave.anchor_ready);
++            return server_plan_prompt_tail(total, start, user_ahead, room, one_pass_tail_limit, true, false);
++        }
++
++        const auto check_anchor = [&](llama_context * ctx, int32_t window) {
++            auto * memory = llama_get_memory(ctx);
++            return memory ? server_check_prompt_anchor(pos_next, llama_memory_seq_pos_min(memory, slot.id),
++                llama_memory_seq_pos_max(memory, slot.id), window) : server_prompt_anchor::missing;
++        };
++        const auto target = check_anchor(ctx_tgt, n_swa);
++        count(one_pass_wave.target[static_cast<std::size_t>(target)]);
++        if (target != server_prompt_anchor::ready) {
++            return fallback;
++        }
++
++        const auto draft = ctx_dft ? check_anchor(ctx_dft, draft_swa) : server_prompt_anchor::ready;
++        count(one_pass_wave.draft[static_cast<std::size_t>(draft)]);
++        return server_plan_prompt_tail(total, start, user_ahead, room, one_pass_tail_limit,
++            false, draft == server_prompt_anchor::ready);
++    }
++
++    server_phase_work phased_work_status(bool include_prompt_only = false) {
++        if (!params_base.cont_batching || mctx || is_enc_dec || use_mixed_batch()) {
++            return server_phase_work::backend;
++        }
++
++        server_slot * first = nullptr;
++        bool has_decode = false;
++        int64_t prefill_rows = 0;
++        for (auto & slot : slots) {
++            if (!slot.is_processing()) {
++                continue;
++            }
++
++            const bool decoding = slot.state == SLOT_STATE_GENERATING;
++            const bool prefilling = slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT;
++            if ((!decoding && !prefilling) || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
++                    !slot.can_split() || slot.task->tokens.has_mtmd || slot.task->is_parent() || slot.task->is_child() ||
++                    slot.n_tokens_split >= 0 || slot.audio_stream || !slot.inp_embd.empty() ||
++                    lora_all_alora(slot.lora) || (first && !first->can_batch_with(slot))) {
++                return server_phase_work::incompatible;
++            }
++            if (slot.spec_is_replay) {
++                return server_phase_work::replay;
++            }
++            if (!slot.spec_i_batch.empty()) {
++                return server_phase_work::draft_indices;
++            }
++            if (decoding && slot.i_batch >= 0) {
++                return server_phase_work::decode_index;
++            }
++            if (!first) {
++                first = &slot;
++            }
++            has_decode |= decoding;
++            if (prefilling) {
++                prefill_rows += slot.task->n_tokens() -
++                    (slot.state == SLOT_STATE_PROCESSING_PROMPT ? slot.prompt.n_tokens() : 0);
++            }
++        }
++
++        if ((!has_decode && !include_prompt_only) || prefill_rows <= 0) {
++            return server_phase_work::no_overlap;
++        }
++        return prefill_rows >= phased_min_prompt_tokens ? server_phase_work::eligible : server_phase_work::short_prefill;
++    }
++
++    bool can_limit_verify(const server_slot & slot) const {
++        return (verify_max > 0 || adaptive_verify_enabled) &&
++            server_verify_compatible(slot.task->type == SERVER_TASK_TYPE_COMPLETION && !slot.task->tokens.has_mtmd,
++                params_base.speculative.has_synth(), slot.spec_is_replay);
++    }
++
+     void pre_decode() {
+         start_waiting_slots();
+         // the recomputed tokens of a paused request are decoded by now, it goes on where it was
+@@ -4186,6 +4624,22 @@
+             }
+         });
+ 
++        const bool load_overlap = gpu_load_enabled && params_base.n_gpu_layers != 0 &&
++            params_base.devices.empty() && params_base.main_gpu == 0 && params_base.split_mode != LLAMA_SPLIT_MODE_TENSOR &&
++            !phased_prefill_enabled && !adaptive_prefill_enabled && !burst_prefill_enabled && !fair_prefill_enabled &&
++            phased_work_status(rate_enabled) == server_phase_work::eligible;
++        rate_eligible = rate_enabled && load_overlap;
++        time_batch_eligible = false;
++        // Select a phase before building drafts or changing the new batch.
++        batch_phase = server_batch_phase::mixed;
++        if (phased_prefill_enabled) {
++            const auto work = phased_work_status();
++            batch_phase = phase_schedule.next(work == server_phase_work::eligible);
++            if (phase_timings_enabled) {
++                phase_wave.note_work(work);
++            }
++        }
++
+         // start populating the batch for this iteration
+         batch.clear();
+ 
+@@ -4197,7 +4651,8 @@
+ 
+         // determine which slots are generating and drafting
+         iterate(slots, [&](server_slot & slot) {
+-            if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
++            if (batch_phase == server_batch_phase::prefill || slot.state != SLOT_STATE_GENERATING ||
++                    slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                 return;
+             }
+ 
+@@ -4220,7 +4675,13 @@
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+ 
+-                const int n_draft_max = slot.get_n_draft_max();
++                int n_draft_max = slot.get_n_draft_max();
++                if (adaptive_draft_enabled && !params_base.speculative.has_synth() && slot.spec_draft.empty()) {
++                    const int maximum = common_speculative_n_max(spec.get());
++                    if (maximum > 0 && n_draft_max >= maximum) {
++                        n_draft_max = slot.adaptive_draft.start(maximum, ggml_time_us());
++                    }
++                }
+ 
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
+@@ -4270,6 +4731,7 @@
+         // generate the actual drafts (if any)
+         if (!drafting.empty()) {
+             queue_tasks.yield_to_queue([&]() {
++                account_time timer(phase_timings_enabled ? &spec_wave.draft_us : nullptr);
+                 common_speculative_draft(spec.get());
+             });
+         }
+@@ -4279,6 +4741,28 @@
+             auto & draft = slot.spec_draft;
+             auto & ckpt  = slot.spec_ckpt;
+ 
++            // Limit only the new proposal prefix. The replay path never enters this loop.
++            const auto proposed = draft.size();
++            if (phase_timings_enabled) {
++                spec_wave.proposed_tokens += proposed;
++            }
++            if (proposed > 0 && can_limit_verify(slot)) {
++                const auto adaptive = adaptive_verify_enabled
++                    ? slot.adaptive_verify.limit(proposed, adaptive_verify_config) : proposed;
++                const auto verify = server_verify_prefix(proposed, adaptive, verify_max);
++                if (verify < proposed) {
++                    GGML_ASSERT(slot.spec_draft_q.empty() || slot.spec_draft_q.size() == proposed);
++                    draft.resize(verify);
++                    if (!slot.spec_draft_q.empty()) {
++                        slot.spec_draft_q.resize(verify);
++                    }
++                    if (phase_timings_enabled) {
++                        spec_wave.rows_cut += proposed - verify;
++                        ++spec_wave.shortened_steps;
++                    }
++                }
++            }
++
+             slot.stats.n_draft_tokens += draft.size();
+ 
+             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
+@@ -4335,9 +4819,129 @@
+         auto & alora_disabled_id = batch.alora_disabled_id;
+ 
+         // next, batch any pending prompts without exceeding n_batch
+-        if (params_base.cont_batching || batch.size() == 0) {
++        if (batch_phase != server_batch_phase::decode && (params_base.cont_batching || batch.size() == 0)) {
+             bool add_ok = true; // false means the batch is full, skip remaining slots
+ 
++            const bool text_batches = (adaptive_prefill_enabled || fair_prefill_enabled || burst_prefill_enabled) &&
++                !mctx && !use_mixed_batch();
++            const bool limit_prefill = adaptive_prefill_enabled && !generating.empty() && text_batches;
++            const auto fair_candidate = [&](server_slot & slot) {
++                return (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT) &&
++                    slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.can_split() &&
++                    !slot.task->is_parent() && !slot.task->is_child() && slot.n_tokens_split < 0 &&
++                    !lora_all_alora(slot.lora) && (!slot_batched || slot_batched->can_batch_with(slot));
++            };
++            const bool burst_prefill = burst_prefill_enabled && text_batches &&
++                std::all_of(slots.begin(), slots.end(), [&](server_slot & slot) {
++                    if (slot.state == SLOT_STATE_PREEMPTED) {
++                        return false;
++                    }
++                    return (slot.state != SLOT_STATE_STARTED && slot.state != SLOT_STATE_PROCESSING_PROMPT) ||
++                        fair_candidate(slot);
++                });
++            int32_t waiting_starts = 0;
++            const bool by_time = time_prefill_enabled && !first_slice_enabled;
++            bool time_eligible = false;
++            if ((first_slice_enabled || by_time) && !phased_prefill_enabled && !fair_prefill_enabled &&
++                    !adaptive_prefill_enabled && !burst_prefill_enabled && !gpu_load_enabled &&
++                    !mctx && !is_enc_dec && !use_mixed_batch() && params_base.cont_batching) {
++                time_eligible = by_time;
++                server_slot * first = slot_batched;
++                for (auto & slot : slots) {
++                    if (!slot.is_processing() || slot.state == SLOT_STATE_GENERATING) {
++                        continue;
++                    }
++                    if (!fair_candidate(slot) || slot.audio_stream || slot.task->tokens.has_mtmd ||
++                            !slot.inp_embd.empty() || (first && !first->can_batch_with(slot))) {
++                        time_eligible = false;
++                        waiting_starts = 0;
++                        break;
++                    }
++                    first = first ? first : &slot;
++                    if (first_slice_enabled) {
++                        waiting_starts += slot.state == SLOT_STATE_STARTED;
++                    }
++                }
++            }
++            const int32_t first_quantum = server_first_quantum(n_batch - batch.size(), waiting_starts, first_slice_rows);
++            int32_t fair_slots_left = 0;
++            if (fair_prefill_enabled && text_batches && !burst_prefill) {
++                fair_slots_left = std::count_if(slots.begin(), slots.end(), fair_candidate);
++            }
++            auto first_slot = (burst_prefill || limit_prefill || fair_slots_left > 1) && !slots.empty()
++                ? next_prefill_slot++ % slots.size() : 0;
++            time_batch_eligible = time_eligible;
++            if (time_eligible) {
++                const int32_t cap = std::min(n_batch, n_ubatch);
++                const bool fresh = prefill_time.fresh(ggml_time_us());
++                double best = 0;
++                bool selected = false;
++                for (std::size_t i = 0; i < slots.size(); ++i) {
++                    auto & slot = slots[i];
++                    if (!fair_candidate(slot)) {
++                        continue;
++                    }
++                    if (!fresh || slot.prefill_since < 0) {
++                        slot.prefill_since = prefill_time.service_us;
++                    }
++                    if (!fresh) {
++                        continue;
++                    }
++                    const int32_t remaining = slot.task->n_tokens() -
++                        (slot.state == SLOT_STATE_PROCESSING_PROMPT ? slot.prompt.n_tokens() : 0);
++                    const double score = prefill_time.priority(slot.prefill_since, remaining, cap);
++                    if (!selected || score > best) {
++                        first_slot = i;
++                        selected = true;
++                        best = score;
++                    }
++                }
++                if (selected && phase_timings_enabled) {
++                    SRV_INF("NAIM time wave: first=%zu us_per_row=%.2f\n", first_slot, prefill_time.us_per_row);
++                }
++            }
++            const int32_t phase_limit = batch_phase == server_batch_phase::prefill
++                ? std::min(n_batch, phased_prefill_tokens) : n_batch;
++            int32_t prompt_limit = limit_prefill ? std::min(phase_limit,
++                batch.size() + server_prefill_budget(n_batch, n_ubatch, generating.size())) : phase_limit;
++
++            const int32_t load_ceiling = std::min(prompt_limit, n_ubatch);
++            if (load_overlap && !generating.empty() && batch.size() > 0) {
++                const auto now = ggml_time_us();
++                const int busy = gpu_load.read(now, rate_enabled);
++                prompt_limit = rate_enabled
++                    ? batch_rate.limit(prompt_limit, n_ubatch, batch.size(), busy, gpu_load.mhz(), now, rate_target_ms)
++                    : server_load_limit(prompt_limit, n_ubatch, batch.size(), busy);
++                if (rate_enabled && phase_timings_enabled) {
++                    SRV_INF("NAIM rate wave: mhz=%d us_per_row=%.2f samples=%u changed=%d\n",
++                        gpu_load.mhz(), batch_rate.us_per_row, batch_rate.samples,
++                        int(prompt_limit != server_load_limit(phase_limit, n_ubatch, batch.size(), busy)));
++                }
++                if (phase_timings_enabled) {
++                    SRV_INF("NAIM load wave: gpu=%d decode_rows=%d limit=%d\n", busy, int(batch.size()), prompt_limit);
++                }
++            }
++
++            std::vector<int32_t> burst_limits;
++            if (burst_prefill) {
++                std::vector<server_prefill_candidate> candidates;
++                for (std::size_t i = 0; i < slots.size(); ++i) {
++                    const auto idx = (first_slot + i) % slots.size();
++                    auto & slot = slots[idx];
++                    if (!fair_candidate(slot)) {
++                        continue;
++                    }
++                    const int32_t remaining = slot.task->n_tokens() -
++                        (slot.state == SLOT_STATE_PROCESSING_PROMPT ? slot.prompt.n_tokens() : 0);
++                    candidates.push_back({idx, std::max<int32_t>(1, remaining), slot.burst_prefill_wait});
++                    slot.burst_prefill_wait = std::min(server_prefill_max_wait_rounds + 1, slot.burst_prefill_wait + 1);
++                }
++                const int32_t min_chunk = std::max<int32_t>(1, std::min(n_batch, n_ubatch) / 2);
++                burst_limits = server_plan_burst_prefill(std::move(candidates), slots.size(),
++                    std::max<int32_t>(0, prompt_limit - batch.size()), min_chunk);
++            }
++
++            // Select by cost and wait time, but put the selected sequences in slot order.
+             iterate(slots, [&](server_slot & slot) {
+                 if (!add_ok || batch.size() >= n_batch) {
+                     return; // batch is full, skip remaining slots
+@@ -4388,6 +4992,27 @@
+                 // this slot still has a prompt to be processed
+                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
+                     const auto & input_tokens = slot.task->tokens;
++                    const bool allow_chunk = slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
++                        !input_tokens.has_mtmd && slot.can_split();
++                    auto batch_limit = allow_chunk ? prompt_limit : n_batch;
++                    if (first_quantum > 0 && waiting_starts > 0 && allow_chunk) {
++                        if (slot.state == SLOT_STATE_STARTED) {
++                            --waiting_starts;
++                        }
++                        batch_limit = batch.size() + server_first_slice(
++                            batch_limit - batch.size(), waiting_starts, first_quantum);
++                    }
++                    if (burst_prefill) {
++                        batch_limit = std::min(batch_limit, batch.size() + burst_limits[slot.id]);
++                    }
++                    const bool fair_slot = fair_slots_left > 0 && fair_candidate(slot);
++                    if (fair_slot) {
++                        const int32_t budget = batch_limit - batch.size();
++                        batch_limit = batch.size() + server_fair_prefill_quantum(budget, fair_slots_left--);
++                    }
++                    if (batch.size() >= batch_limit) {
++                        return;
++                    }
+ 
+                     // used to determine the number of tokens added to the batch for the current slot
+                     const auto n_tokens_prev = batch.size();
+@@ -4740,6 +5365,18 @@
+                         }
+                     }
+ 
++                    if (load_overlap && batch_limit < load_ceiling && allow_chunk) {
++                        batch_limit = server_load_tail(batch_limit, load_ceiling, batch.size(),
++                            slot.task->n_tokens() - slot.prompt.n_tokens());
++                    }
++
++                    // Leave a short remainder free unless it can complete a prompt.
++                    const int32_t room = batch_limit - batch.size();
++                    if (fair_slot && room < std::min<int32_t>(64, std::min(n_batch, n_ubatch)) &&
++                        slot.task->n_tokens() - slot.prompt.n_tokens() > room && batch.size() != 0) {
++                        return;
++                    }
++
+                     // If using an alora, there may be uncached tokens that come
+                     // before the invocation sequence. When this happens, the
+                     // tokens before the invocation sequence need to be
+@@ -4825,10 +5462,12 @@
+                     const auto & spans = slot.task->params.message_spans;
+                     const auto last_user_pos = spans.last_user_message_pos();
+ 
++                    const auto one_pass = plan_one_pass_prefill(slot, do_checkpoint, batch_limit - batch.size(), last_user_pos);
++
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+ 
+                     // add prompt tokens for processing in the current batch
+-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
++                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < batch_limit) {
+                         // get next token to process
+                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
+                         if (cur_tok == LLAMA_TOKEN_NULL) {
+@@ -4885,12 +5524,22 @@
+                         //  - 4
+                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+                         if (do_checkpoint) {
+-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
++                            const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+ 
+                             bool should_break = false;
+                             for (int offset : checkpoint_offsets) {
++                                // Keep the terminal checkpoint without forcing a second tail batch.
++                                if (burst_prefill && offset != 4) {
++                                    continue;
++                                }
+                                 const int n_last = std::min(n_batch, offset);
+                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
++                                    if (one_pass.compact || (one_pass.user_ahead && slot.prompt.n_tokens() < last_user_pos)) {
++                                        if (phase_timings_enabled) {
++                                            ++one_pass_wave.skipped_tail_cuts;
++                                        }
++                                        continue;
++                                    }
+                                     should_break = true;
+                                     break;
+                                 }
+@@ -4903,6 +5552,12 @@
+ 
+                     // the number of tokens added to the batch for the current slot
+                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
++                    if (time_eligible && n_tokens_cur > 0) {
++                        slot.prefill_since = -1;
++                    }
++                    if (burst_prefill && n_tokens_cur > 0) {
++                        slot.burst_prefill_wait = 0;
++                    }
+ 
+                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
+ 
+@@ -4937,36 +5592,40 @@
+                         }
+                     }
+ 
+-                    const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+-                    const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+-
+-                    // nothing to checkpoint yet
+-                    // TODO: is this check needed?
+-                    if (do_checkpoint && pos_min < 0) {
+-                        do_checkpoint = false;
+-                    }
+-
+-                    // do not checkpoint after mtmd chunks
+-                    do_checkpoint = do_checkpoint && !has_mtmd;
+-
+-                    // no need to create checkpoints that are too close together, unless it's the last user message
+-                    do_checkpoint = do_checkpoint && (
+-                            slot.prompt.checkpoints.empty() ||
+-                            is_last_user_message || near_prompt_end ||
++                    const bool terminal_checkpoint =
++                        n_tokens_start == slot.task->n_tokens() - std::min<int32_t>(4, n_batch);
++                    // Preserve the last user and terminal boundaries. Skip nearby incidental fragments.
++                    do_checkpoint = do_checkpoint && !has_mtmd && (!burst_prefill || n_tokens_cur > 0) && (
++                            slot.prompt.checkpoints.empty() || is_last_user_message ||
++                            (burst_prefill ? terminal_checkpoint : near_prompt_end) ||
+                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+-                    SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
++                    // Reuse a close exact anchor. Keep the last-user checkpoint.
++                    if (one_pass.compact && slot.state == SLOT_STATE_DONE_PROMPT) {
++                        do_checkpoint = one_pass.save_anchor || is_last_user_message;
++                    }
+ 
+-                    // note: we create the checkpoint before calling llama_decode(), so the current batch is not
+-                    //       yet processed and therefore it is not part of the checkpoint.
++                    // Checkpoint the state before this batch is evaluated.
+                     if (do_checkpoint) {
+-                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
++                        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
++                        const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
++                        if (pos_min >= 0) {
++                            const int64_t t0 = phase_timings_enabled && slot.task->t_naim_enqueued > 0 ? ggml_time_us() : 0;
++                            create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
++                            if (t0 > 0) {
++                                ++slot.stats.n_naim_checkpoints;
++                                slot.stats.t_naim_checkpoints += ggml_time_us() - t0;
++                            }
++                            if (phase_timings_enabled && one_pass.compact && one_pass.save_anchor) {
++                                ++one_pass_wave.tail_anchors;
++                            }
++                        }
+                     }
+                 }
+ 
+                 if (!slot_batched) {
+                     slot_batched = &slot;
+                 }
+-            });
++            }, burst_prefill ? 0 : first_slot);
+         }
+     }
+ 
+@@ -5128,21 +5787,72 @@
+             }
+         }
+ 
++        int32_t prompt_rows = 0;
+         bool has_output = false;
++        uint64_t verify_rows = 0;
+         for (int i = off; i < off + batch.view.size(); ++i) {
+-            has_output |= batch.tokens[i].output;
++            const auto & token = batch.tokens[i];
++            has_output |= token.output;
++            if (rate_eligible && token.is_prompt) {
++                ++prompt_rows;
++            }
++            if (phase_timings_enabled && !token.is_prompt && !slots[token.id_slot].spec_i_batch.empty()) {
++                ++verify_rows;
++            }
+         }
+ 
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
++        const int64_t t_submit = phase_timings_enabled ? ggml_time_us() : 0;
+         int ret = 0;
+         queue_tasks.yield_to_queue([&]() {
++            account_time timer(verify_rows > 0 ? &spec_wave.target_us : nullptr);
++            const bool measure = rate_eligible && !rate_pending && n_prompt_queued == 0 && has_output &&
++                off == 0 && batch.view.size() == batch.size() && prompt_rows > 0;
++            const auto start = measure ? ggml_time_us() : 0;
+             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+             if (ret == 0 && has_output) {
+                 llama_synchronize(ctx_tgt);
++                if (measure) {
++                    const auto end = ggml_time_us();
++                    const int cap = std::min(llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt));
++                    const bool accepted = gpu_load.read(end, true) >= 0 &&
++                        batch_rate.observe(batch.size(), cap, end - start, gpu_load.mhz(), end);
++                    if (phase_timings_enabled) {
++                        SRV_INF("NAIM service wave: rows=%d prompt=%d elapsed_us=%" PRId64 " mhz=%d accepted=%d\n",
++                            int(batch.size()), prompt_rows, end - start, gpu_load.mhz(), int(accepted));
++                    }
++                }
+             }
++            rate_pending = rate_enabled && (ret != 0 || !has_output);
+         });
+ 
++        if (time_prefill_enabled && ret != 0) {
++            time_batch_eligible = false;
++            if (n_prompt_queued > 0) {
++                prefill_window.include(false);
++            }
++        }
++        if (ret == 0 && verify_rows > 0) {
++            spec_wave.verify_rows += verify_rows;
++            ++spec_wave.target_verify_batches;
++        }
++        if (ret == 0 && t_submit > 0) {
++            int32_t last_prompt_slot = -1;
++            for (int32_t i = off; i < off + batch.view.size(); ++i) {
++                const auto & token = batch.tokens[i];
++                if (!token.is_prompt || token.id_slot == last_prompt_slot) {
++                    continue;
++                }
++                last_prompt_slot = token.id_slot;
++                auto & stats = slots[token.id_slot].stats;
++                if (stats.t_naim_first_decode == 0) {
++                    stats.t_naim_first_decode = t_submit;
++                }
++                ++stats.n_naim_prefill_batches;
++            }
++        }
++
+         if (ret != 0) {
+             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
+             // get a cell and no smaller batch can fit: make room by pausing a request.
+@@ -5341,6 +6051,7 @@
+ 
+             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
+             const int64_t t_now = ggml_time_us();
++            slot.adaptive_draft.finish(t_now, 1);
+ 
+             slot.stats.n_gen += 1;
+ 
+@@ -5388,9 +6099,15 @@
+             // batch indices of the draft tokens, used to get the token probabilities below
+             auto spec_i_batch = std::move(slot.spec_i_batch);
+ 
+-            // verify and try to accept the draft
++            // Verify and accept a draft. Only a checkpoint rollback needs the saved sampler.
+             {
+-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
++                const bool use_ckpt_tgt =
++                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
++                const bool snapshot = server_need_sampler_snapshot(lazy_spec_snapshot_enabled, use_ckpt_tgt);
++                const bool replay = slot.spec_is_replay;
++                account_time verify_timer(phase_timings_enabled ? &spec_wave.verify_us : nullptr);
++                common_sampler_ptr smpl_save(snapshot ? common_sampler_clone(slot.smpl.get()) : nullptr);
+ 
+                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
+                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
+@@ -5414,17 +6131,28 @@
+                 }
+ 
+                 GGML_ASSERT(accepted.size() >= 1);
++                verify_timer.stop();
++                if (adaptive_verify_enabled && can_limit_verify(slot)) {
++                    slot.adaptive_verify.observe(n_draft, accepted.size() - 1);
++                }
++                if (phase_timings_enabled) {
++                    ++spec_wave.verify_steps;
++                    spec_wave.snapshots_saved += snapshot;
++                    spec_wave.snapshots_skipped += !snapshot;
++                    spec_wave.replay_steps += replay;
++                    if (!replay) {
++                        spec_wave.draft_tokens += n_draft;
++                        spec_wave.accepted_tokens += accepted.size() - 1;
++                    }
++                }
+ 
+                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+-
+-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+-                const bool use_ckpt_tgt =
+-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+-
+-                // check for partial draft acceptance
+                 if (n_rollback > 0) {
+                     if (use_ckpt_tgt) {
++                        account_time rollback_timer(phase_timings_enabled ? &spec_wave.rollback_us : nullptr);
++                        if (phase_timings_enabled) {
++                            ++spec_wave.rollback_steps;
++                        }
+                         if (trace > 0) {
+                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
+                         }
+@@ -5462,6 +6190,9 @@
+             }
+ 
+             const auto ids = std::move(slot.spec_draft);
++            if (adaptive_draft_enabled) {
++                slot.adaptive_draft.finish(ggml_time_us(), ids.size());
++            }
+ 
+             size_t n_accepted = ids.size() - 1;
+             if (slot.spec_is_replay && n_accepted > 0) {
+@@ -5490,7 +6221,14 @@
+             slot.sampled = ids.back(); // last accepted token
+             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
+ 
+-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
++            {
++                const bool trim = n_draft + 1 > ids.size();
++                account_time rollback_timer(phase_timings_enabled && trim ? &spec_wave.rollback_us : nullptr);
++                if (phase_timings_enabled && trim) {
++                    ++spec_wave.rollback_steps;
++                }
++                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
++            }
+ 
+             for (size_t i = 0; i < ids.size(); ++i) {
+                 completion_token_output result;
+@@ -5553,6 +6291,9 @@
+         if (n_prompt_queued == 0) {
+             t_prompt_start = t_decode_start;
+         }
++        if (time_prefill_enabled) {
++            prefill_window.include(time_batch_eligible);
++        }
+         n_prompt_queued += n_tokens;
+     }
+ 
+@@ -5561,7 +6302,12 @@
+         if (n_prompt_queued == 0) {
+             return;
+         }
+-        metrics.add_prompt(n_prompt_queued, ggml_time_us() - t_prompt_start);
++        const int64_t end = ggml_time_us();
++        if (time_prefill_enabled && prefill_window.finish()) {
++            prefill_time.observe(n_prompt_queued, end - t_prompt_start, end,
++                std::min(llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt)));
++        }
++        metrics.add_prompt(n_prompt_queued, end - t_prompt_start);
+         n_prompt_queued = 0;
+     }
+ 
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -168,6 +168,22 @@
+         base["draft_n_accepted"] = n_draft_accepted;
+     }
+ 
++    if (t_naim_result_ready > 0) {
++        const auto put_ms = [&](const char * name, int64_t start, int64_t end) {
++            if (start > 0 && end >= start) {
++                base[name] = (end - start) / 1000.0;
++            }
++        };
++        put_ms("naim_engine_queue_ms", t_naim_enqueued, t_naim_launched);
++        put_ms("naim_engine_launch_to_prompt_ms", t_naim_launched, t_start);
++        put_ms("naim_engine_prompt_to_decode_ms", t_start, t_naim_first_decode);
++        put_ms("naim_engine_tail_ms", t_gen_last, t_naim_result_ready);
++        put_ms("naim_engine_total_ms", t_naim_enqueued, t_naim_result_ready);
++        base["naim_engine_prefill_batches"] = n_naim_prefill_batches;
++        base["naim_engine_prompt_checkpoints"] = n_naim_checkpoints;
++        base["naim_engine_prompt_checkpoint_ms"] = t_naim_checkpoints / 1000.0;
++    }
++
+     return base;
+ }
+ 
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -478,6 +478,14 @@
+     int64_t t_prompt_last = 0;
+     int64_t t_gen_last    = 0;
+ 
++    int64_t t_naim_enqueued     = 0;
++    int64_t t_naim_launched     = 0;
++    int64_t t_naim_first_decode = 0;
++    int64_t t_naim_result_ready = 0;
++    uint64_t n_naim_prefill_batches = 0;
++    uint64_t n_naim_checkpoints = 0;
++    int64_t t_naim_checkpoints = 0;
++
+     // can only move one direction: start -> prompt -> gen
+     void update_prompt_start() {
+         GGML_ASSERT(t_start == 0);
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -5,6 +5,8 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cstdlib>
++#include <string_view>
+ #include <iterator>
+ #include <thread>
+ 
+@@ -26,6 +28,19 @@
+     return type != SERVER_TASK_TYPE_METRICS;
+ }
+ 
++static void naim_mark_enqueued(server_task & task) {
++    static const bool enabled = [] {
++        const auto * value = std::getenv("NAIM_LLAMA_PHASE_TIMINGS");
++        return value != nullptr && std::string_view(value) == "1";
++    }();
++    if (enabled && task.type == SERVER_TASK_TYPE_COMPLETION && task.t_naim_enqueued == 0) {
++        task.t_naim_enqueued = ggml_time_us();
++        for (auto & child : task.child_tasks) {
++            child.t_naim_enqueued = task.t_naim_enqueued;
++        }
++    }
++}
++
+ int server_queue::post(server_task && task, bool front) {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     GGML_ASSERT(task.id != -1);
+@@ -36,6 +51,7 @@
+     const int  task_id     = task.id;
+     const bool reset_timer = task_resets_idle_timer(task.type);
+     QUE_DBG("new task, id = %d, front = %d\n", task_id, front);
++    naim_mark_enqueued(task);
+     if (front) {
+         queue_tasks.push_front(std::move(task));
+     } else {
+@@ -61,6 +77,7 @@
+         }
+         reset_timer |= task_resets_idle_timer(task.type);
+         QUE_DBG("new task, id = %d/%d, front = %d\n", task.id, (int) tasks.size(), front);
++        naim_mark_enqueued(task);
+         if (front) {
+             queue_tasks.push_front(std::move(task));
+         } else {
+@@ -351,10 +368,30 @@
+                 break; // process new tasks
+             } else {
+                 // wait for new tasks or timeout for checking sleeping condition
++                const bool was_idle = n_inflight == 0;
+                 bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
+                     return (!queue_tasks.empty() || !running);
+                 });
+                 if (res) {
++                    // Only collect at a wake from idle. Never delay the active decode loop.
++                    static const bool coordinated = [] {
++                        const char * value = std::getenv("NAIM_LLAMA_COORDINATED_ADMISSION");
++                        return value && std::string_view(value) == "1";
++                    }();
++                    if (coordinated && was_idle && running && queue_tasks.size() == 1 &&
++                            queue_tasks.front().type == SERVER_TASK_TYPE_COMPLETION) {
++                        condition_tasks.wait_for(lock, std::chrono::milliseconds(4), [&] {
++                            if (!running || queue_tasks.empty()) {
++                                return true;
++                            }
++                            for (const auto & task : queue_tasks) {
++                                if (task.type != SERVER_TASK_TYPE_COMPLETION) {
++                                    return true;
++                                }
++                            }
++                            return false;
++                        });
++                    }
+                     break; // new task arrived or terminate
+                 }
+                 // otherwise, loop again to check sleeping condition
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -171,6 +171,8 @@
+ 
+ struct server_task {
+     int id = -1; // to be filled by server_queue
++    int64_t t_naim_enqueued = 0;
++    int64_t t_naim_launched = 0;
+ 
+     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
+     size_t index = 0; // used when there are multiple prompts (batch request)
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -312,6 +312,7 @@
+     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+     ARGS -m unittest discover -s tests -p test_kv_cache_scales.py -v
+ )
++llama_build_and_test(test-server-adaptive-scheduling.cpp  LABEL behavior)
+ llama_build_and_test(test-json-schema.cpp  LABEL behavior)
+ llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+ llama_build_and_test(test-chat-template.cpp  LABEL behavior)
+--- /dev/null
++++ b/tools/server/server-adaptive-scheduling.h
+@@ -0,0 +1,430 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++inline int32_t server_prefill_budget(int32_t n_batch, int32_t n_ubatch, std::size_t n_generating) {
++    if (n_generating == 0) {
++        return n_batch;
++    }
++
++    const int32_t maximum = std::min(n_batch, n_ubatch);
++    const int32_t minimum = std::min(maximum, 64);
++    return std::max(minimum, static_cast<int32_t>(maximum / (n_generating + 1)));
++}
++
++inline int32_t server_fair_prefill_quantum(int32_t budget, int32_t ready) {
++    if (ready <= 1 || budget <= 0) {
++        return budget;
++    }
++
++    const int32_t share = budget / ready + (budget % ready != 0);
++    return std::min(budget, std::max<int32_t>(64, share));
++}
++
++inline constexpr unsigned server_prefill_max_wait_rounds = 3;
++
++struct server_prefill_candidate {
++    std::size_t slot;
++    int32_t remaining;
++    unsigned wait_rounds;
++};
++
++inline std::vector<int32_t> server_plan_burst_prefill(
++        std::vector<server_prefill_candidate> candidates, std::size_t n_slots, int32_t room, int32_t min_chunk) {
++    std::stable_sort(candidates.begin(), candidates.end(), [room](const auto & a, const auto & b) {
++        const bool aged_a = a.wait_rounds >= server_prefill_max_wait_rounds;
++        const bool aged_b = b.wait_rounds >= server_prefill_max_wait_rounds;
++        if (aged_a != aged_b) {
++            return aged_a;
++        }
++        if (aged_a) {
++            return a.wait_rounds > b.wait_rounds;
++        }
++
++        const bool completes_a = a.remaining <= room;
++        const bool completes_b = b.remaining <= room;
++        if (completes_a != completes_b) {
++            return completes_a;
++        }
++        return completes_a && a.remaining < b.remaining;
++    });
++
++    std::vector<int32_t> limits(n_slots, 0);
++    for (const auto & candidate : candidates) {
++        if (room == 0) {
++            break;
++        }
++        if (candidate.remaining > room && room < min_chunk && candidate.wait_rounds < server_prefill_max_wait_rounds) {
++            continue;
++        }
++        const int32_t granted = std::min(room, candidate.remaining);
++        limits[candidate.slot] = granted;
++        room -= granted;
++    }
++    return limits;
++}
++
++enum class server_batch_phase { mixed, prefill, decode, count };
++
++enum class server_phase_work {
++    eligible, backend, incompatible, replay, draft_indices, decode_index, no_overlap, short_prefill, count
++};
++
++struct server_phase_wave {
++    std::array<uint64_t, static_cast<std::size_t>(server_phase_work::count)> work {};
++    std::array<uint64_t, static_cast<std::size_t>(server_batch_phase::count)> steps {};
++    uint64_t updates = 0;
++    uint64_t stalled = 0;
++
++    void note_work(server_phase_work reason) {
++        ++work[static_cast<std::size_t>(reason)];
++        ++updates;
++    }
++
++    void note_step(server_batch_phase phase, bool progressed) {
++        if (progressed) {
++            ++steps[static_cast<std::size_t>(phase)];
++        } else if (phase != server_batch_phase::mixed) {
++            ++stalled;
++        }
++    }
++
++    uint64_t work_count(server_phase_work reason) const {
++        return work[static_cast<std::size_t>(reason)];
++    }
++
++    uint64_t step_count(server_batch_phase phase) const {
++        return steps[static_cast<std::size_t>(phase)];
++    }
++};
++
++class server_phase_schedule {
++public:
++    server_batch_phase next(bool compatible_mixed_work) {
++        if (!compatible_mixed_work) {
++            phase_ = server_batch_phase::prefill;
++            steps_ = 0;
++            return server_batch_phase::mixed;
++        }
++        return phase_;
++    }
++
++    void finish(server_batch_phase phase, bool progressed, unsigned prefill_steps, unsigned decode_steps) {
++        if (phase == server_batch_phase::mixed) {
++            return;
++        }
++
++        const bool prefill = phase == server_batch_phase::prefill;
++        if (!progressed || ++steps_ >= (prefill ? prefill_steps : decode_steps)) {
++            phase_ = prefill ? server_batch_phase::decode : server_batch_phase::prefill;
++            steps_ = 0;
++        }
++    }
++
++private:
++    server_batch_phase phase_ = server_batch_phase::prefill;
++    unsigned steps_ = 0;
++};
++
++enum class server_prompt_anchor { ready, missing, position, window, count };
++
++inline server_prompt_anchor server_check_prompt_anchor(int32_t next, int32_t first, int32_t last, int32_t window) {
++    if (next <= 0 || first < 0) {
++        return server_prompt_anchor::missing;
++    }
++    if (last != next - 1 || first > last) {
++        return server_prompt_anchor::position;
++    }
++    if (window > 0 && first > std::max<int32_t>(0, next - window + 1)) {
++        return server_prompt_anchor::window;
++    }
++    return server_prompt_anchor::ready;
++}
++
++struct server_prompt_tail_plan {
++    bool user_ahead = false;
++    bool compact = false;
++    bool save_anchor = false;
++};
++
++inline server_prompt_tail_plan server_plan_prompt_tail(int32_t prompt, int32_t start, int32_t last_user,
++        int32_t room, int32_t max_tail, bool has_anchor, bool can_create_anchor) {
++    const bool user_ahead = last_user > start && last_user < prompt && prompt - last_user <= max_tail;
++    const bool compact = start > 0 && prompt > start && prompt - start <= std::min(room, max_tail) &&
++        (has_anchor || can_create_anchor);
++    return {user_ahead, compact, compact && !has_anchor};
++}
++
++inline bool server_need_sampler_snapshot(bool lazy, bool may_restore_sampler) {
++    return !lazy || may_restore_sampler;
++}
++
++inline bool server_verify_compatible(bool text_completion, bool synthetic, bool replay) {
++    return text_completion && !synthetic && !replay;
++}
++
++inline std::size_t server_verify_prefix(std::size_t proposed, std::size_t adaptive, std::size_t fixed) {
++    const auto limit = std::min(proposed, adaptive);
++    return fixed == 0 ? limit : std::min(limit, fixed);
++}
++
++struct server_adaptive_verify_config {
++    std::size_t warmup = 12;
++    std::size_t minimum = 8;
++    std::size_t margin = 3;
++    std::size_t max_trim_pct = 33;
++    std::size_t probe = 8;
++};
++
++class server_adaptive_verify {
++public:
++    static constexpr std::size_t history_capacity = 32;
++
++    std::size_t limit(std::size_t proposed, const server_adaptive_verify_config & config) {
++        if (proposed != proposed_) {
++            *this = {};
++            proposed_ = proposed;
++        }
++        if (proposed <= config.minimum || count_ < config.warmup || shortened_ >= config.probe) {
++            return proposed;
++        }
++
++        const auto best_recent = *std::max_element(history_.begin(), history_.begin() + count_);
++        const auto trim_floor = proposed - (proposed * config.max_trim_pct / 100);
++        return std::min(proposed, std::max({config.minimum, trim_floor, best_recent + config.margin}));
++    }
++
++    void observe(std::size_t verified, std::size_t accepted) {
++        if (verified == 0 || verified > proposed_ || accepted > verified) {
++            return;
++        }
++        if (verified == proposed_) {
++            history_[next_] = accepted;
++            next_ = (next_ + 1) % history_capacity;
++            count_ = std::min(count_ + 1, history_capacity);
++            shortened_ = 0;
++        } else if (accepted == verified) {
++            // The observations for this prefix are censored. Resume full verification.
++            count_ = 0;
++            next_ = 0;
++            shortened_ = 0;
++        } else {
++            ++shortened_;
++        }
++    }
++
++private:
++    std::array<std::size_t, history_capacity> history_ {};
++    std::size_t proposed_ = 0;
++    std::size_t count_ = 0;
++    std::size_t next_ = 0;
++    std::size_t shortened_ = 0;
++};
++
++class server_adaptive_draft {
++public:
++    // An incomplete draft may need target replay. Keep the same sample open until it emits.
++    int start(int maximum, int64_t now_us) {
++        maximum_ = maximum;
++        if (started_us_ != 0) {
++            return depth();
++        }
++
++        if (warmup_ == 0 && serving_ == 0) {
++            while (samples_[arm_].n >= samples_per_arm || (arm_ == 1 && maximum_ < 2)) {
++                if (++arm_ == samples_.size()) {
++                    choose();
++                    break;
++                }
++            }
++        }
++
++        started_us_ = now_us;
++        return depth();
++    }
++
++    void finish(int64_t now_us, std::size_t emitted) {
++        if (started_us_ == 0) {
++            return;
++        }
++
++        if (warmup_ != 0) {
++            --warmup_;
++        } else if (serving_ != 0) {
++            if (--serving_ == 0) {
++                samples_ = {};
++                arm_ = 0;
++            }
++        } else if (now_us > started_us_ && emitted > 0) {
++            auto & sample = samples_[arm_];
++            sample.us += now_us - started_us_;
++            sample.tokens += emitted;
++            ++sample.n;
++        }
++
++        started_us_ = 0;
++    }
++
++private:
++    struct sample {
++        unsigned n = 0;
++        int64_t us = 0;
++        std::size_t tokens = 0;
++
++        double cost() const {
++            return double(us) / double(tokens);
++        }
++    };
++
++    static constexpr unsigned warmup_rounds = 32;
++    static constexpr unsigned samples_per_arm = 4;
++    static constexpr unsigned rounds_per_choice = 48;
++
++    int maximum_ = 0;
++    int64_t started_us_ = 0;
++    std::size_t arm_ = 0;
++    unsigned warmup_ = warmup_rounds;
++    unsigned serving_ = 0;
++    std::array<sample, 3> samples_ {};
++
++    int depth() const {
++        switch (arm_) {
++            case 0: return maximum_;
++            case 1: return std::max(1, maximum_ / 2);
++            default: return 0;
++        }
++    }
++
++    void choose() {
++        arm_ = 0;
++        for (std::size_t i = 1; i < samples_.size(); ++i) {
++            // Keep the configured depth when results are close.
++            if (samples_[i].tokens > 0 && samples_[i].cost() < 0.85 * samples_[arm_].cost()) {
++                arm_ = i;
++            }
++        }
++        serving_ = rounds_per_choice;
++    }
++};
++
++// Total row ceiling for a mixed batch. Leave completed decode and verification rows intact.
++inline int32_t server_load_limit(int32_t limit, int32_t micro, int32_t rows, int busy) {
++    if (busy < 70 || busy > 100 || rows <= 0 || rows >= limit || micro <= 0) {
++        return limit;
++    }
++    const int32_t capacity = std::min(limit, micro);
++    const bool heavy = busy >= 90 && rows >= std::max(1, capacity / 64);
++    const int32_t target = capacity - capacity / (heavy ? 4 : 8);
++    // Allow at least a small prompt slice even for a large verification batch.
++    return std::max(target, rows + std::min(64, limit - rows));
++}
++
++// Do not split off a small tail after the cache lookup. Respect the original hard ceiling.
++inline int32_t server_load_tail(int32_t soft, int32_t hard, int32_t used, int32_t remaining) {
++    if (used >= soft || soft >= hard || remaining <= soft - used || remaining > hard - used) {
++        return soft;
++    }
++    const int32_t end = used + remaining;
++    return end - soft <= hard / 8 ? end : soft;
++}
++
++// Track service per target row for sizeable synchronized batches only.
++// A new clock reading may reduce the estimated rate, never increase it.
++struct server_batch_rate {
++    double us_per_row = 0;
++    double sample_mhz = 0;
++    int64_t last = 0;
++    unsigned samples = 0;
++
++    bool observe(int rows, int capacity, int64_t elapsed, int mhz, int64_t now) {
++        if (capacity <= 0 || rows < capacity - capacity / 2 || rows > capacity ||
++                elapsed <= 0 || mhz <= 0) {
++            return false;
++        }
++        if (now - last > 15000000) {
++            *this = {};
++        }
++        const double weight = samples ? 0.35 : 1.0;
++        us_per_row += weight * (double(elapsed) / rows - us_per_row);
++        sample_mhz += weight * (mhz - sample_mhz);
++        last = now;
++        samples = std::min(2u, samples + 1);
++        return true;
++    }
++
++    int32_t limit(int32_t hard, int32_t micro, int32_t rows, int busy, int mhz,
++                  int64_t now, int target_ms) const {
++        const int32_t previous = server_load_limit(hard, micro, rows, busy);
++        if (samples < 2 || now - last > 15000000 || mhz <= 0 || busy < 70 ||
++                busy > 100 || rows <= 0 || rows >= hard || micro <= 0) {
++            return previous;
++        }
++        const int32_t cap = std::min(hard, micro);
++        const double projected = cap * us_per_row * std::clamp(sample_mhz / mhz, 1.0, 1.25);
++        const double ratio = 1000.0 * target_ms / projected;
++        // Quantize the budget to avoid a new graph shape for every timing change.
++        const int divisor = ratio < 0.82 ? 4 : ratio < 0.96 ? 8 : 0;
++        const int32_t target = divisor ? cap - cap / divisor : cap;
++        return std::max(target, rows + std::min(64, hard - rows));
++    }
++};
++
++// Fix the reservation before visiting any slot. A continuing prompt cannot
++// consume the first slice of a later request. The next batch packs normally.
++inline int32_t server_first_quantum(int32_t room, int32_t waiting, int32_t requested) {
++    if (waiting <= 0 || waiting > room / 64 || requested <= 0) {
++        return 0;
++    }
++    return std::min(requested, room / (waiting + 1));
++}
++
++inline int32_t server_first_slice(int32_t room, int32_t waiting, int32_t quantum) {
++    return int32_t(std::max<int64_t>(0, int64_t(room) - int64_t(waiting) * quantum));
++}
++
++// Account only for completed prompt service. Several asynchronous views can
++// share one synchronization point. Elapsed time can include intervening host work.
++struct server_prefill_window {
++    bool valid = true;
++
++    void include(bool eligible) {
++        valid = valid && eligible;
++    }
++
++    bool finish() {
++        const bool accepted = valid;
++        valid = true;
++        return accepted;
++    }
++};
++
++struct server_prefill_time {
++    double us_per_row = 0;
++    int64_t service_us = 0;
++    int64_t last_us = 0;
++
++    bool observe(uint64_t rows, int64_t elapsed, int64_t now, int32_t capacity) {
++        if (capacity <= 0 || rows < uint64_t(std::max(1, capacity / 8)) ||
++                elapsed <= 0 || elapsed > 30000000 || now < last_us) {
++            return false;
++        }
++        const double sample = double(elapsed) / rows;
++        us_per_row = !fresh(now) ? sample : (3 * us_per_row + sample) / 4;
++        service_us += elapsed;
++        last_us = now;
++        return true;
++    }
++
++    bool fresh(int64_t now) const {
++        return us_per_row > 0 && now >= last_us && now - last_us <= 5000000;
++    }
++
++    // One batch of missed service offsets up to one batch of remaining work.
++    double priority(int64_t since, int32_t remaining, int32_t capacity) const {
++        return double(service_us - since) - us_per_row * std::clamp(remaining, 1, capacity);
++    }
++};
+--- /dev/null
++++ b/tests/test-server-adaptive-scheduling.cpp
+@@ -0,0 +1,259 @@
++#include "../tools/server/server-adaptive-scheduling.h"
++
++#undef NDEBUG
++#include <cassert>
++
++static void warmup(server_adaptive_draft & draft, int maximum) {
++    for (int i = 0; i < 32; ++i) {
++        const int64_t start = (i + 1) * 10;
++        assert(draft.start(maximum, start) == maximum);
++        assert(draft.start(maximum, start + 1) == maximum);
++        draft.finish(start + 5, 1);
++    }
++}
++
++static int select_depth(int maximum, int fastest) {
++    server_adaptive_draft draft;
++    warmup(draft, maximum);
++    int64_t now = 1000;
++    for (int i = 0; i < (maximum == 1 ? 8 : 12); ++i) {
++        const int depth = draft.start(maximum, now);
++        const auto emitted = std::size_t(depth + 1);
++        now += (depth == fastest ? 100 : 200) * emitted;
++        draft.finish(now, emitted);
++        ++now;
++    }
++    return draft.start(maximum, now);
++}
++
++int main() {
++    {
++        server_prefill_window window;
++        window.include(true);
++        window.include(false);
++        window.include(true);
++        assert(!window.finish());
++        window.include(true);
++        assert(window.finish());
++        server_prefill_time time;
++        assert(!time.fresh(0));
++        assert(!time.observe(0, 100, 100, 4096));
++        assert(!time.observe(511, 100, 100, 4096));
++        assert(!time.observe(512, 0, 100, 4096));
++        assert(time.observe(1024, 102400, 200000, 4096));
++        assert(time.us_per_row == 100 && time.service_us == 102400);
++        assert(time.priority(0, 20, 4096) > time.priority(0, 2000, 4096));
++        assert(time.observe(4096, 409600, 700000, 4096));
++        assert(time.priority(0, 8000, 4096) > time.priority(time.service_us, 1, 4096));
++        assert(!time.fresh(5700001));
++        assert(time.observe(512, 102400, 6000000, 4096));
++        assert(time.us_per_row == 200);
++        assert(!time.observe(512, 100, 5000000, 4096));
++    }
++    assert(server_first_slice(4096, 9, 128) == 2944);
++    assert(server_first_quantum(63, 1, 128) == 0);
++    assert(server_first_quantum(128, 2, 128) == 42);
++    assert(server_first_quantum(4096, 0, 128) == 0);
++    for (int room = 1; room <= 4096; ++room) {
++        for (int wait = 1; wait <= 20; ++wait) {
++            for (int request : {64, 128, 512}) {
++                int left = room;
++                const int slice = server_first_quantum(room, wait, request);
++                if (!slice) {
++                    assert(room < 64 * wait);
++                    continue;
++                }
++                for (int old = 0; old < 10; ++old) {
++                    left -= server_first_slice(left, wait, slice);
++                    assert(left >= wait * slice);
++                }
++                for (int n = wait - 1; n >= 0; --n) {
++                    const int grant = server_first_slice(left, n, slice);
++                    assert(grant >= slice && grant <= left);
++                    left -= grant;
++                }
++                assert(left == 0);
++            }
++        }
++    }
++    server_batch_rate rate;
++    assert(!rate.observe(512, 4096, 100000, 2400, 1));
++    assert(!rate.observe(4096, 4096, 100000, 0, 1));
++    assert(!rate.observe(4096, 4096, 0, 2400, 1));
++    assert(rate.samples == 0);
++    assert(rate.observe(4096, 4096, 700000, 2400, 2));
++    assert(rate.limit(4096,4096,96,98,2400,3,750) == 3072);
++    rate.observe(4096, 4096, 700000, 2400, 4);
++    assert(rate.limit(4096,4096,96,98,2400,5,750) == 4096);
++    assert(rate.limit(4096,4096,96,98,1800,5,750) == 3584);
++    assert(rate.limit(4096,4096,96,98,2400,16000005,750) == 3072);
++    assert(rate.limit(4096,4096,96,-1,2400,5,750) == 4096);
++    rate.observe(4096,4096,1500000,2400,6);
++    assert(rate.limit(4096,4096,16,98,2400,7,750) == 3072);
++    assert(rate.limit(4096,4096,4090,98,2400,7,750) == 4096);
++    rate.observe(4096,4096,1000000,2400,17000006);
++    assert(rate.samples == 1);
++    assert(server_load_limit(4096, 4096, 16, 100) == 3584);
++    assert(server_load_tail(3072, 4096, 2000, 1300) == 3300);
++    assert(server_load_tail(3072, 4096, 2000, 1700) == 3072);
++    assert(server_load_tail(3072, 4096, 2000, 2200) == 3072);
++    assert(server_load_tail(3072, 4096, 2000, 900) == 3072);
++    assert(server_load_limit(4096, 4096, 96, -1) == 4096);
++    assert(server_load_limit(4096, 4096, 96, 69) == 4096);
++    assert(server_load_limit(4096, 4096, 96, 70) == 3584);
++    assert(server_load_limit(4096, 4096, 96, 90) == 3072);
++    assert(server_load_limit(4096, 1024, 800, 100) == 864);
++    assert(server_load_limit(4096, 4096, 0, 100) == 4096);
++    for (int cap = 1; cap <= 256; ++cap) {
++        for (int rows = 0; rows < cap; ++rows) {
++            for (int busy : {-1, 0, 70, 89, 90, 100, 101}) {
++                const int limit = server_load_limit(cap, 128, rows, busy);
++                assert(limit > rows && limit <= cap);
++            }
++        }
++    }
++    assert(server_verify_compatible(true, false, false));
++    assert(!server_verify_compatible(false, false, false));
++    assert(!server_verify_compatible(true, true, false));
++    assert(!server_verify_compatible(true, false, true));
++
++    assert(server_verify_prefix(15, 15, 0) == 15);
++    assert(server_verify_prefix(15, 15, 11) == 11);
++    assert(server_verify_prefix(15, 11, 0) == 11);
++    assert(server_verify_prefix(15, 11, 12) == 11);
++    assert(server_verify_prefix(15, 12, 11) == 11);
++    assert(server_verify_prefix(5, 5, 11) == 5);
++    assert(server_verify_prefix(0, 0, 11) == 0);
++
++    server_adaptive_verify verify;
++    const server_adaptive_verify_config test_config {2, 8, 3, 33, 2};
++    assert(verify.limit(15, test_config) == 15);
++    verify.observe(15, 2);
++    assert(verify.limit(15, test_config) == 15);
++    verify.observe(15, 5);
++    assert(verify.limit(15, test_config) == 11);
++    verify.observe(11, 3);
++    assert(verify.limit(15, test_config) == 11);
++    verify.observe(11, 3);
++    assert(verify.limit(15, test_config) == 15);
++    verify.observe(15, 6);
++    assert(verify.limit(15, test_config) == 11);
++    verify.observe(11, 11);
++    assert(verify.limit(15, test_config) == 15);
++    verify.observe(15, 3);
++    verify.observe(15, 13);
++    assert(verify.limit(15, test_config) == 15);
++    assert(verify.limit(14, test_config) == 14);
++    verify.observe(14, 2);
++    assert(verify.limit(14, test_config) == 14);
++    verify = {};
++    assert(verify.limit(15, test_config) == 15);
++
++    using anchor = server_prompt_anchor;
++    assert(server_check_prompt_anchor(200, 0, 199, 2048) == anchor::ready);
++    assert(server_check_prompt_anchor(3000, 953, 2999, 2048) == anchor::ready);
++    assert(server_check_prompt_anchor(3000, 954, 2999, 2048) == anchor::window);
++    assert(server_check_prompt_anchor(3000, 954, 2998, 2048) == anchor::position);
++    assert(server_check_prompt_anchor(3000, 954, 3000, 2048) == anchor::position);
++    assert(server_check_prompt_anchor(200, -1, -1, 2048) == anchor::missing);
++    assert(server_check_prompt_anchor(3000, 954, 2999, 0) == anchor::ready);
++
++    const auto upcoming = server_plan_prompt_tail(2000, 0, 1800, 2048, 512, false, false);
++    assert(upcoming.user_ahead && !upcoming.compact && !upcoming.save_anchor);
++    const auto user = server_plan_prompt_tail(2000, 1800, 1800, 2048, 512, false, true);
++    assert(!user.user_ahead && user.compact && user.save_anchor);
++    const auto existing = server_plan_prompt_tail(2000, 1800, 1750, 200, 512, true, false);
++    assert(existing.compact && !existing.save_anchor);
++    assert(!server_plan_prompt_tail(2000, 1800, 1750, 199, 512, true, true).compact);
++    assert(!server_plan_prompt_tail(2000, 1800, 1750, 200, 199, true, true).compact);
++    assert(!server_plan_prompt_tail(2000, 1800, 1750, 200, 512, false, false).compact);
++    assert(!server_plan_prompt_tail(32, 0, 0, 128, 512, false, true).compact);
++    assert(server_need_sampler_snapshot(false, false));
++    assert(server_need_sampler_snapshot(false, true));
++    assert(!server_need_sampler_snapshot(true, false));
++    assert(server_need_sampler_snapshot(true, true));
++
++    server_phase_wave wave;
++    using work = server_phase_work;
++    using batch = server_batch_phase;
++    wave.note_work(work::eligible);
++    wave.note_step(batch::prefill, true);
++    wave.note_work(work::eligible);
++    wave.note_step(batch::decode, true);
++    wave.note_work(work::replay);
++    wave.note_step(batch::mixed, true);
++    wave.note_work(work::eligible);
++    wave.note_step(batch::prefill, false);
++    assert(wave.updates == 4 && wave.stalled == 1);
++    assert(wave.work_count(work::eligible) == 3 && wave.work_count(work::replay) == 1);
++    assert(wave.step_count(batch::prefill) == 1 && wave.step_count(batch::decode) == 1);
++    assert(wave.step_count(batch::mixed) == 1);
++
++    server_phase_schedule schedule;
++    using phase = server_batch_phase;
++    assert(schedule.next(false) == phase::mixed);
++    assert(schedule.next(true) == phase::prefill);
++    schedule.finish(phase::prefill, true, 2, 3);
++    assert(schedule.next(true) == phase::prefill);
++    schedule.finish(phase::prefill, true, 2, 3);
++    for (int i = 0; i < 3; ++i) {
++        assert(schedule.next(true) == phase::decode);
++        schedule.finish(phase::decode, true, 2, 3);
++    }
++    assert(schedule.next(true) == phase::prefill);
++    schedule.finish(phase::prefill, false, 2, 3);
++    assert(schedule.next(true) == phase::decode);
++    schedule.finish(phase::decode, false, 2, 3);
++    assert(schedule.next(true) == phase::prefill);
++    schedule.finish(phase::prefill, true, 2, 3);
++    assert(schedule.next(false) == phase::mixed);
++    assert(schedule.next(true) == phase::prefill);
++    schedule.finish(phase::prefill, true, 2, 3);
++    assert(schedule.next(true) == phase::prefill);
++
++    const std::vector<server_prefill_candidate> burst{{0, 9000, 0}, {1, 150, 0}, {2, 50, 0}, {3, 8000, 0}};
++    assert((server_plan_burst_prefill(burst, 4, 4096, 1024) == std::vector<int32_t>{3896, 150, 50, 0}));
++    assert((server_plan_burst_prefill(burst, 4, 190, 64) == std::vector<int32_t>{0, 140, 50, 0}));
++    assert((server_plan_burst_prefill(burst, 4, 40, 64) == std::vector<int32_t>{0, 0, 0, 0}));
++    auto aged = burst;
++    aged.back().wait_rounds = server_prefill_max_wait_rounds;
++    assert((server_plan_burst_prefill(aged, 4, 4096, 1024) == std::vector<int32_t>{0, 0, 0, 4096}));
++    assert((server_plan_burst_prefill(aged, 4, 40, 64) == std::vector<int32_t>{0, 0, 0, 40}));
++
++    assert(server_fair_prefill_quantum(4096, 4) == 1024);
++    assert(server_fair_prefill_quantum(1000, 3) == 334);
++    assert(server_fair_prefill_quantum(72, 4) == 64);
++    assert(server_fair_prefill_quantum(40, 4) == 40);
++    assert(server_fair_prefill_quantum(7, 1) == 7);
++    assert(server_fair_prefill_quantum(0, 4) == 0);
++
++    assert(server_prefill_budget(4096, 2048, 0) == 4096);
++    assert(server_prefill_budget(4096, 2048, 1) == 1024);
++    assert(server_prefill_budget(4096, 2048, 7) == 256);
++    assert(server_prefill_budget(4096, 2048, 64) == 64);
++    assert(server_prefill_budget(32, 16, 8) == 16);
++
++    assert(select_depth(15, 15) == 15);
++    assert(select_depth(15, 7) == 7);
++    assert(select_depth(15, 0) == 0);
++    assert(select_depth(1, 0) == 0);
++
++    server_adaptive_draft draft;
++    warmup(draft, 15);
++    for (int i = 0; i < 12; ++i) {
++        const int64_t start = (i + 10) * 100;
++        const int depth = i < 4 ? 15 : i < 8 ? 7 : 0;
++        assert(draft.start(15, start) == depth);
++        assert(draft.start(15, start + 1) == depth);
++        draft.finish(start + 5, 1);
++    }
++    for (int i = 0; i < 48; ++i) {
++        const int64_t start = (i + 30) * 100;
++        assert(draft.start(15, start) == 15);
++        draft.finish(start + 5, 1);
++    }
++    // A new sample cycle can select another depth when the task changes.
++    assert(draft.start(15, 8000) == 15);
++    draft = {};
++    assert(draft.start(15, 8001) == 15);
++}

@@ -1,0 +1,110 @@
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -62,6 +62,16 @@
+             dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(value * scale);
+         }
+     }
++}
++
++// Dense SM120 Q8_0 tiles can write the local column index directly.
++template <ggml_type type>
++static constexpr __device__ bool ggml_cuda_mmq_direct_dense_store() {
++#if defined(BLACKWELL_MMA_AVAILABLE) && __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL
++    return type == GGML_TYPE_Q8_0;
++#else
++    return false;
++#endif
+ }
+ 
+ // has_fusion: accumulators l and l + ne/2 hold the up and gate values of one output element, the GLU of the two is written.
+@@ -109,6 +119,8 @@
+                 if (fallback && i > i_max) {
+                     continue;
+                 }
++
++                const int dst_col = ggml_cuda_mmq_direct_dense_store<type>() && !ids_dst ? j : ids_dst[j];
+ 
+                 if (has_fusion) {
+                     const int sum_index = (j0/tile_C::J + n)*tile_C::ne + l;
+@@ -122,7 +134,7 @@
+                         up   *= scale_up;
+                         gate *= scale_gate;
+                     }
+-                    dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(ggml_cuda_op_glu_single(glu_op, gate, up, glu_limit));
++                    dst[dst_col*stride + i] = ggml_cuda_cast<dst_t>(ggml_cuda_op_glu_single(glu_op, gate, up, glu_limit));
+                 } else {
+                     float value = sum[(j0/tile_C::J + n)*tile_C::ne + l];
+                     if constexpr (type == GGML_TYPE_NVFP4) {
+@@ -132,7 +144,7 @@
+                     } else {
+                         GGML_UNUSED(y_scale_used);
+                     }
+-                    dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(value * scale_up);
++                    dst[dst_col*stride + i] = ggml_cuda_cast<dst_t>(value * scale_up);
+                 }
+             }
+         }
+@@ -398,21 +410,22 @@
+ 
+     const uint32_t nti = (nrows_x + I - 1) / I; // Number of tiles in I direction
+ 
+-    // Initialize the ids for writing back data with just the index.
+-    // For regular matrix multiplications this is never changed.
+-    // For MoE the correct indices are loaded from ids_dst.
+     extern __shared__ int ids_dst_shared[]; // Stored at beginning of shared memory.
+-#pragma unroll
+-    for (int j0 = 0; j0 < J; j0 += nwarps*warp_size) {
+-        const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
+-
+-        if (j0 + nwarps*warp_size > J && j >= J) {
+-            break;
+-        }
+-
+-        ids_dst_shared[j] = j;
+-    }
+-    __syncthreads();
++    const int * tile_ids = ggml_cuda_mmq_direct_dense_store<type>() && !ids_dst ? nullptr : ids_dst_shared;
++    if (tile_ids) {
++        // Initialize the output columns. MoE tiles replace them with the mapped columns below.
++#pragma unroll
++        for (int j0 = 0; j0 < J; j0 += nwarps*warp_size) {
++            const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
++
++            if (j0 + nwarps*warp_size > J && j >= J) {
++                break;
++            }
++
++            ids_dst_shared[j] = j;
++        }
++        __syncthreads();
++    }
+ 
+     // The fused kernel needs the whole K range of a tile in one block, so it always uses tiling.
+     if constexpr (has_fusion || force_tiling || !ggml_cuda_mmq_get_stream_k(type, J, fallback, prec_src1)) {
+@@ -482,7 +495,7 @@
+ 
+         constexpr bool fixup = false;
+         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion>
+-            (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
++            (x, x_gate, offset_x, y + offset_y, tile_ids, dst, offset_dst, tmp_fixup, y_scale_tile,
+              glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, ncols_y, stride_col_dst,
+              tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, type_dst);
+         return;
+@@ -560,7 +573,7 @@
+ 
+         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
+         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
+-            (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
++            (x, x_gate, offset_x, y + offset_y, tile_ids, dst, offset_dst, tmp_fixup, y_scale_tile,
+              glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
+              tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst);
+ 
+@@ -628,7 +641,7 @@
+ 
+     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
+     mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
+-        (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
++        (x, x_gate, offset_x, y + offset_y, tile_ids, dst, offset_dst, tmp_fixup, y_scale_tile,
+          glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
+          tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst);
+ }

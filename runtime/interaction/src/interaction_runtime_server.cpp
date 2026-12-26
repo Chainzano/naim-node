@@ -31,6 +31,7 @@
 #include "naim/runtime/interaction/tool_disclosure_service.h"
 #include "naim/runtime/runtime_status.h"
 #include "naim/state/plane_runtime_token.h"
+#include "naim/control/interaction/interaction_kv_scope.h"
 #include "naim/state/state_json.h"
 
 namespace naim::interaction_runtime {
@@ -645,7 +646,7 @@ InteractionRuntimeServer::PrepareConversation(const HttpRequest &request) {
     return ProxyRawRequestThroughController(
         request, "/api/v1/planes/" + config_.plane_name +
                      "/interaction/chat/completions/prepare");
-  auto wrapped = TryBuildWrappedRuntimeExecution(request.body);
+  auto wrapped = TryBuildWrappedRuntimeExecution(request);
   if (!wrapped) {
     const auto payload = nlohmann::json::parse(request.body);
     if (!naim::controller::ProvidedContextPolicy{}.IsProvidedOnly(payload))
@@ -1001,7 +1002,7 @@ void InteractionRuntimeServer::ExecuteStream(
 
 bool InteractionRuntimeServer::ShouldProxyRawRequestThroughController(
     const HttpRequest& request) const {
-  if (TryBuildWrappedRuntimeExecution(request.body).has_value()) {
+  if (TryBuildWrappedRuntimeExecution(request).has_value()) {
     return false;
   }
   if (config_.controller_url.empty()) {
@@ -1133,7 +1134,7 @@ void InteractionRuntimeServer::ProxyRawStreamThroughController(
 
 InteractionRuntimeServer::RuntimeExecution
 InteractionRuntimeServer::BuildRuntimeExecution(const HttpRequest& request) const {
-  if (const auto wrapped = TryBuildWrappedRuntimeExecution(request.body);
+  if (const auto wrapped = TryBuildWrappedRuntimeExecution(request);
       wrapped.has_value()) {
     return *wrapped;
   }
@@ -1142,7 +1143,8 @@ InteractionRuntimeServer::BuildRuntimeExecution(const HttpRequest& request) cons
 
 std::optional<InteractionRuntimeServer::RuntimeExecution>
 InteractionRuntimeServer::TryBuildWrappedRuntimeExecution(
-    const std::string& body) const {
+    const HttpRequest& http_request) const {
+  const auto& body = http_request.body;
   if (body.empty()) {
     return std::nullopt;
   }
@@ -1162,6 +1164,14 @@ InteractionRuntimeServer::TryBuildWrappedRuntimeExecution(
   RuntimeExecution execution;
   execution.resolution.desired_state = request.desired_state;
   execution.resolution.status_payload = request.status_payload;
+  // The scope is trusted only on the controller-authenticated path.
+  if (!config_.direct_proxy_token.empty() &&
+      DirectProxyTokenMatches(http_request, config_.direct_proxy_token) &&
+      request.desired_state.plane_name == config_.plane_name) {
+    execution.resolution.request_kv_scope = request.request_kv_scope;
+    execution.resolution.request_kv_proof = naim::controller::SignInteractionKvScope(
+        request.desired_state, config_.direct_proxy_token, request.request_kv_scope);
+  }
   execution.request_context.original_payload = request.payload;
   execution.request_context.payload = request.payload;
   execution.request_context.structured_output_json =
@@ -1184,11 +1194,12 @@ InteractionRuntimeServer::BuildDirectRuntimeExecution(const HttpRequest& request
         "interaction-runtime plane state payload is missing desired_state");
   }
 
-  const nlohmann::json payload =
+  auto payload =
       request.body.empty() ? nlohmann::json::object() : nlohmann::json::parse(request.body);
   if (!payload.is_object()) {
     throw std::runtime_error("interaction-runtime request body must be a JSON object");
   }
+  naim::controller::RemoveInteractionKvScope(payload);
 
   RuntimeExecution execution;
   execution.resolution.desired_state =

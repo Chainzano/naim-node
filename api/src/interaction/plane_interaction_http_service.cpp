@@ -20,6 +20,7 @@
 #include "naim/api/skills/plane_skill_call_http_service.h"
 #include "naim/control/interaction/interaction_conversation_service.h"
 #include "naim/control/interaction/interaction_dispatch_identity.h"
+#include "naim/control/interaction/interaction_kv_scope.h"
 #include "naim/control/interaction/interaction_response_features.h"
 #include "naim/control/interaction/interaction_service.h"
 #include "naim/control/interaction/managed_inference_policy.h"
@@ -952,8 +953,8 @@ HttpResponse PlaneInteractionHttpService::Complete(
           !ProvidedContextPolicy{}.IsProvidedOnly(request_context.payload))
         return build_plane_error(409, "managed_inference_configuration_required",
             "Managed inference requires a direct cancellable runtime, protected provided "
-            "context, one vLLM or llama.cpp replica and sequence, and explicitly "
-            "disabled prefix caching", false);
+            "context, one vLLM or llama.cpp replica and disabled or user-isolated "
+            "prefix caching", false);
       request_context.managed_inference = true;
     }
     // Only managed operations allows the plane skills: it checked the
@@ -984,6 +985,8 @@ HttpResponse PlaneInteractionHttpService::Complete(
         return build_plane_error(
             400, "provided_preparation_required",
             "Preparation requires nonstreaming provided context", false);
+      resolution.request_kv_scope = BuildInteractionKvScope(
+          resolution.desired_state, principal->owner_kind, principal->owner_user_id);
       auto prepared = interaction_service_.ProxyJson(
           resolution, request_id, "POST", "/v1/chat/completions/prepare",
           request_context.payload.dump());

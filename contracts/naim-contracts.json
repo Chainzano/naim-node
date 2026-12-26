@@ -2301,6 +2301,58 @@
       ]
      },
      "then": {}
+    },
+    {
+     "if": {
+      "properties": {
+       "runtime": {
+        "properties": {
+         "engine": {
+          "const": "llama.cpp"
+         },
+         "speculative_config": {
+          "properties": {
+           "method": {
+            "const": "auto"
+           }
+          },
+          "required": [
+           "method"
+          ]
+         }
+        },
+        "required": [
+         "engine",
+         "speculative_config"
+        ]
+       }
+      },
+      "required": [
+       "runtime"
+      ]
+     },
+     "then": {
+      "properties": {
+       "infer": {
+        "properties": {
+         "env": {
+          "properties": {
+           "NAIM_REPLICA_UPSTREAMS": false
+          }
+         },
+         "replicas": {
+          "minimum": 2
+         }
+        },
+        "required": [
+         "replicas"
+        ]
+       }
+      },
+      "required": [
+       "infer"
+      ]
+     }
     }
    ],
    "definitions": {
@@ -5616,9 +5668,134 @@
        "then": {
         "properties": {
          "speculative_config": {
+          "allOf": [
+           {
+            "else": {
+             "if": {
+              "properties": {
+               "method": {
+                "enum": [
+                 "auto",
+                 "dflash2"
+                ]
+               }
+              },
+              "required": [
+               "method"
+              ]
+             },
+             "then": {
+              "properties": {
+               "num_speculative_tokens": {
+                "maximum": 7
+               }
+              }
+             }
+            },
+            "if": {
+             "properties": {
+              "draft_family": {
+               "const": "muse-glimmer"
+              }
+             },
+             "required": [
+              "draft_family"
+             ]
+            },
+            "then": {
+             "properties": {
+              "method": {
+               "enum": [
+                "auto",
+                "dflash2"
+               ]
+              }
+             }
+            }
+           },
+           {
+            "if": {
+             "properties": {
+              "method": {
+               "enum": [
+                "dflash2",
+                "auto"
+               ]
+              }
+             },
+             "required": [
+              "method"
+             ]
+            },
+            "then": {
+             "properties": {
+              "draft_file": {
+               "description": "Filename of the draft model in /naim/shared/drafts.",
+               "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*\\.gguf(?![\\s\\S])",
+               "type": "string"
+              },
+              "num_speculative_tokens": {
+               "maximum": 15
+              }
+             },
+             "required": [
+              "draft_file"
+             ]
+            }
+           },
+           {
+            "if": {
+             "properties": {
+              "method": {
+               "const": "auto"
+              }
+             },
+             "required": [
+              "method"
+             ]
+            },
+            "then": {
+             "properties": {
+              "replica_profiles": {
+               "contains": {
+                "enum": [
+                 "gb10",
+                 "rtx_pro_6000",
+                 "strix_halo"
+                ]
+               },
+               "description": "One profile per infer replica, in replica order.",
+               "items": {
+                "enum": [
+                 "gb10",
+                 "rtx_pro_6000",
+                 "strix_halo",
+                 "generic"
+                ]
+               },
+               "minItems": 2,
+               "type": "array"
+              }
+             },
+             "required": [
+              "replica_profiles"
+             ]
+            }
+           }
+          ],
           "properties": {
+           "draft_family": {
+            "enum": [
+             "qwen4",
+             "muse-glimmer"
+            ]
+           },
            "method": {
-            "const": "mtp"
+            "enum": [
+             "mtp",
+             "dflash2",
+             "auto"
+            ]
            }
           }
          }

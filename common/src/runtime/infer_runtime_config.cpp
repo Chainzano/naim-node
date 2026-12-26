@@ -1,3 +1,4 @@
+#include "naim/runtime/draft_policy.h"
 #include "naim/runtime/infer_runtime_config.h"
 
 #include <filesystem>
@@ -322,6 +323,14 @@ std::string RenderInferRuntimeConfigJsonForInstance(
   const int gateway_listen_port = InferGatewayPort(state, infer.name);
   const int llama_port = ResolveInferPort(infer, "NAIM_LLAMA_PORT", state.inference.llama_port);
   const auto replica_upstreams = InferReplicaUpstreams(infer);
+  auto draft = state.inference.speculative_config_json.empty()
+                   ? json::object()
+                   : json::parse(state.inference.speculative_config_json);
+  if (state.inference.runtime_engine == "llama.cpp" && draft.value("method", "") == "auto" &&
+      replica_upstreams.empty()) {
+    draft = runtime::ReplicaDraftConfig(
+        draft, std::stoul(infer.labels.at("naim.draft-replica-index")));
+  }
 
   const json value = {
       {"naim_version", "0.1.0"},
@@ -332,6 +341,7 @@ std::string RenderInferRuntimeConfigJsonForInstance(
       {"plane",
        {
            {"name", state.plane_name},
+           {"protected", state.protected_plane},
            {"control_root", state.control_root},
        }},
       {"control",
@@ -381,11 +391,7 @@ std::string RenderInferRuntimeConfigJsonForInstance(
            {"calculate_kv_scales", state.inference.calculate_kv_scales},
            {"enable_prefix_caching", state.inference.enable_prefix_caching},
            {"prefix_match_unit", state.inference.prefix_match_unit},
-           {"speculative_config",
-            state.inference.speculative_config_json.empty()
-                ? nlohmann::json::object()
-                : nlohmann::json::parse(
-                      state.inference.speculative_config_json)},
+           {"speculative_config", draft},
            {"compilation_config",
             state.inference.compilation_config_json.empty()
                 ? nlohmann::json::object()

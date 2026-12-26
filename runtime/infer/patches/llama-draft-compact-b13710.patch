@@ -1,0 +1,260 @@
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1727,6 +1727,24 @@
+ 
+         batch.clear();
+ 
++        static const bool lookahead = [] {
++            const char * flag = std::getenv("NAIM_DRAFT_LOOKAHEAD");
++            return flag && std::strcmp(flag, "1") == 0;
++        }();
++        static const bool check_gpu = [] {
++            const char * flag = std::getenv("NAIM_DRAFT_CHECK_PATH");
++            return flag && std::strcmp(flag, "1") == 0;
++        }();
++        static const bool compact_path = [] {
++            const char * compact = std::getenv("NAIM_DRAFT_COMPACT_PATH");
++            const char * gpu = std::getenv("NAIM_DRAFT_GPU_PATH");
++            return compact && std::strcmp(compact, "1") == 0 && gpu && std::strcmp(gpu, "1") == 0;
++        }();
++        const int32_t draft_block_size = params.n_max + 1;
++        bool compact = compact_path && lookahead && !check_gpu && params.p_min <= 0.0f &&
++            selector_top_k > 1 && selector_top_k <= 64 && draft_block_size > 1 && draft_block_size <= 64 &&
++            draft_block_size <= block_size && 2 * draft_block_size - 1 <= n_embd_dec;
++
+         // build one batch holding every drafting sequence's noise block into a single decode
+         // record where each block starts and its size
+         std::vector<int32_t> i_block_beg(n_seq, -1);
+@@ -1738,6 +1756,7 @@
+                 continue;
+             }
+ 
++            compact &= dp.temp <= 0.0f && !(params.probabilistic && dp.result_q);
+             common_sampler_reset(smpls[seq_id].get());
+ 
+             const int32_t n = (int32_t) dp.pos0;
+@@ -1756,7 +1775,9 @@
+         }
+ 
+         // decode all sequence's noise block in a single batch
++        llama_set_dflash2_compact_path(ctx_dft, compact ? draft_block_size : 0);
+         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++        llama_set_dflash2_compact_path(ctx_dft, 0);
+         if (ret != 0) {
+             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
+             return;
+@@ -1775,6 +1796,18 @@
+ 
+             const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
++
++            const float * anchor = lattice + (size_t) beg * n_embd_dec;
++            if (compact && anchor[0] == LLAMA_DFLASH2_COMPACT_PATH) {
++                if (result.size() + (size_t) (n_block_tokens - 1) >= (size_t) params.n_min) {
++                    for (int32_t i = 1; i < n_block_tokens; ++i) {
++                        result.push_back((llama_token) anchor[n_block_tokens + i - 1]);
++                    }
++                } else {
++                    result.clear();
++                }
++                continue;
++            }
+ 
+             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
+             const bool sample = params.probabilistic && dp.result_q;
+@@ -1793,16 +1826,7 @@
+ 
+             // Maximize the expected number of consecutive matches under the
+             // selector distribution. Keep the target sampler authoritative.
+-            static const bool lookahead = [] {
+-                const char * flag = std::getenv("NAIM_DRAFT_LOOKAHEAD");
+-                return flag && std::strcmp(flag, "1") == 0;
+-            }();
+             std::vector<int32_t> path;
+-            static const bool check_gpu = [] {
+-                const char * flag = std::getenv("NAIM_DRAFT_CHECK_PATH");
+-                return flag && std::strcmp(flag, "1") == 0;
+-            }();
+-            const float * anchor = lattice + (size_t) beg * n_embd_dec;
+             const bool gpu_path = lookahead && !sample && dp.temp <= 0.0f && params.p_min <= 0.0f &&
+                 n_block_tokens <= n_embd_dec && n_block_tokens <= 64 && selector_top_k <= 64 &&
+                 anchor[0] == -15001.0f;
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -1386,8 +1386,8 @@
+ }
+ #endif
+ 
+-// The anchor row is zero and has no candidate scores. Use it for the
+-// chosen indices only. Keep the full lattice for sampling and CPU fallback.
++// The anchor row carries the selected indices, followed by their token IDs
++// when there is room. The other rows retain the lattice for CPU fallback.
+ static __global__ void draft_path_f32(float * data, int width, int length, int k) {
+     __shared__ float value[2][64];
+     __shared__ unsigned char path[64][64];
+@@ -1431,6 +1431,9 @@
+         for (int i = 1; i < length; ++i) {
+             p = path[i][p];
+             anchor[i] = (float) p;
++            if (width >= 2 * length - 1) {
++                anchor[length + i - 1] = anchor[(size_t) i * width + p];
++            }
+         }
+         anchor[0] = -15001.0f;
+     }
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1760,6 +1760,90 @@
+     }
+ }
+ 
++bool llama_context::copy_dflash2_compact_path(
++        ggml_backend_t backend, const ggml_tensor * tensor, const llama_ubatch & ubatch,
++        int64_t offset, float * out) const {
++    const int32_t length = dflash2_compact_block_size;
++    const int32_t width = model.hparams.n_embd_nextn();
++    if (length <= 1 || length > 64 || 2 * length - 1 > width || ubatch.n_seqs_unq == 0 ||
++            ubatch.n_tokens != uint32_t(length) * ubatch.n_seqs_unq || tensor->type != GGML_TYPE_F32 ||
++            tensor->ne[0] != width || tensor->ne[1] != ubatch.n_tokens || !ggml_is_contiguous(tensor)) {
++        return false;
++    }
++
++    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++    if (!reg || std::strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
++        return false;
++    }
++
++    // The compact rows must have the same ordering as the requested draft blocks.
++    if (!ubatch.data || ubatch.data->batch_idxs.size() != ubatch.n_tokens) {
++        return false;
++    }
++    const auto & batch_idxs = ubatch.data->batch_idxs;
++    for (size_t i = 0; i < batch_idxs.size(); ++i) {
++        if (batch_idxs[i] != offset + (int64_t) i) {
++            return false;
++        }
++    }
++
++    const size_t stride = size_t(length) * width;
++    ggml_backend_tensor_get_2d_async(backend, tensor, out, 0, (2 * length - 1) * sizeof(float),
++            ubatch.n_seqs_unq, stride * sizeof(float), stride * sizeof(float));
++    ggml_backend_synchronize(backend);
++
++    // Check every block before returning compact output. A failed GPU path leaves
++    // the anchor zero, so the caller copies the full lattice from this same graph.
++    const int32_t top_k = model.hparams.dflash_selector_top_k;
++    const int32_t n_vocab = model.vocab.n_tokens();
++    for (uint32_t block = 0; block < ubatch.n_seqs_unq; ++block) {
++        const float * anchor = out + block * stride;
++        if (anchor[0] != -15001.0f) {
++            return false;
++        }
++        for (int32_t i = 1; i < length; ++i) {
++            const float index = anchor[i];
++            const float token = anchor[length + i - 1];
++            if (!(index >= 0.0f && index < top_k && token >= 0.0f && token < n_vocab) ||
++                    std::trunc(index) != index || std::trunc(token) != token) {
++                return false;
++            }
++        }
++    }
++    static const bool audit = [] {
++        const char * flag = std::getenv("NAIM_DRAFT_COMPACT_AUDIT");
++        return flag && std::strcmp(flag, "1") == 0;
++    }();
++    if (audit) {
++        std::vector<float> full(stride * ubatch.n_seqs_unq);
++        ggml_backend_tensor_get(tensor, full.data(), 0, full.size() * sizeof(float));
++        for (uint32_t block = 0; block < ubatch.n_seqs_unq; ++block) {
++            const float * anchor = out + block * stride;
++            const float * reference = full.data() + block * stride;
++            for (int32_t i = 1; i < length; ++i) {
++                GGML_ASSERT(anchor[i] == reference[i]);
++                GGML_ASSERT(anchor[length + i - 1] == reference[size_t(i) * width + int(anchor[i])]);
++            }
++        }
++        fprintf(stderr, "NAIM compact checked blocks=%u length=%d width=%d\n",
++                       unsigned(ubatch.n_seqs_unq), length, width);
++    }
++    static const bool reported = [length, width] {
++        fprintf(stderr, "NAIM compact active length=%d width=%d\n", length, width);
++        return true;
++    }();
++    GGML_UNUSED(reported);
++    for (uint32_t block = 0; block < ubatch.n_seqs_unq; ++block) {
++        out[block * stride] = LLAMA_DFLASH2_COMPACT_PATH;
++    }
++    return true;
++}
++
++void llama_context::set_dflash2_compact_path(int32_t block_size) {
++    dflash2_compact_block_size = block_size;
++}
++
+ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
+     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
+ 
+@@ -2923,7 +3007,9 @@
+                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
+ 
+                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
+-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
++                if (masked || !copy_dflash2_compact_path(backend_h, t_h_nextn, ubatch, offset, embd_nextn_out)) {
++                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
++                }
+                 extract_all_idxs = extract_all_idxs || !masked;
+             }
+         }
+@@ -5248,6 +5334,10 @@
+     return ctx->set_embeddings_nextn_dev(value);
+ }
+ 
++void llama_set_dflash2_compact_path(llama_context * ctx, int32_t block_size) {
++    ctx->set_dflash2_compact_path(block_size);
++}
++
+ bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, float * out) {
+     return ctx->get_h_nextn_rows(row0, n_rows, out);
+ }
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -125,6 +125,7 @@
+ 
+     void set_embeddings (bool value);
+     void set_embeddings_nextn(bool value, bool masked);
++    void set_dflash2_compact_path(int32_t block_size);
+     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+     void set_embeddings_layer_inp_dev(bool value);
+     bool set_embeddings_layer_inp_attn(bool value);
+@@ -277,6 +278,8 @@
+ 
+     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
+     bool h_nextn_dev_alloc();
++    bool copy_dflash2_compact_path(ggml_backend_t backend, const ggml_tensor * tensor,
++            const llama_ubatch & ubatch, int64_t offset, float * out) const;
+ 
+     ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
+ 
+@@ -382,6 +385,7 @@
+     // populated only when cparams.embeddings_nextn is enabled and the model graph
+     // sets llm_graph_result::t_h_nextn
+     buffer_view<float> embd_nextn = {nullptr, 0};
++    int32_t dflash2_compact_block_size = 0;
+ 
+     // host buffers for output layer input embeddings, per layer
+     // populated when cparams.output_layer_inp[il] is true
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -47,6 +47,11 @@
+ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
+ 
+ LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
++
++// On a greedy DFlash2 decode, return selected indices and token IDs in each anchor row.
++// A positive block size enables the compact transfer. Zero restores full rows.
++LLAMA_API void llama_set_dflash2_compact_path(struct llama_context * ctx, int32_t block_size);
++constexpr float LLAMA_DFLASH2_COMPACT_PATH = -15002.0f;
+ 
+ // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
+ // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).

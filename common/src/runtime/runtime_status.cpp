@@ -648,6 +648,7 @@ json ToJson(const RuntimeStatus& status) {
       {"enabled_gpu_nodes", status.enabled_gpu_nodes},
       {"data_parallel_size", status.data_parallel_size},
       {"data_parallel_size_local_max", status.data_parallel_size_local_max},
+      {"user_kv_isolation", status.user_kv_isolation},
       {"replica_groups_expected", status.replica_groups_expected},
       {"replica_groups_ready", status.replica_groups_ready},
       {"replica_groups_degraded", status.replica_groups_degraded},
@@ -750,6 +751,7 @@ RuntimeStatus RuntimeStatusFromJson(const json& value) {
   status.data_parallel_size_local_max = value.value("data_parallel_size_local_max", 0);
   status.replica_health_managed = value.value("replica_health_managed", false);
   status.replica_health_unix_ms = value.value("replica_health_unix_ms", std::int64_t{0});
+  status.user_kv_isolation = value.value("user_kv_isolation", false);
   status.replica_groups_expected = value.value("replica_groups_expected", 0);
   status.replica_groups_ready = value.value("replica_groups_ready", 0);
   status.replica_groups_degraded = value.value("replica_groups_degraded", 0);

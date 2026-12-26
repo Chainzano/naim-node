@@ -1,8 +1,10 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "naim/runtime/infer/runtime/infer_runtime_types.h"
@@ -16,7 +18,13 @@ struct ReplicaHealthSnapshot {
   std::vector<std::string> ready_upstreams;
   int observed_replicas = 0;
   std::int64_t observed_at_unix_ms = 0;
+  std::unordered_map<std::string, std::vector<std::string>> gpu_devices{};
 };
+
+// Each connected set of replicas that shares a physical device counts as
+// one group. Missing device information uses one conservative group.
+std::size_t CountReplicaGpuGroups(const ReplicaHealthSnapshot& health,
+                                 const std::vector<std::string>& candidates);
 
 struct ReplicaTopology {
   std::string data_parallel_mode = "off";

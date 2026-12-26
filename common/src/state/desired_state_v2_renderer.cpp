@@ -1008,6 +1008,11 @@ void DesiredStateV2Renderer::RenderInferInstance() {
         });
       }
     }
+    if (infer_index > 0 && !state_.inference.speculative_config_json.empty() &&
+        nlohmann::json::parse(state_.inference.speculative_config_json).value("method", "") ==
+            "auto") {
+      infer.labels["naim.draft-replica-index"] = std::to_string(infer_index - 1);
+    }
     infer_names_.push_back(infer.name);
     rendered_infers.push_back(std::move(infer));
   }

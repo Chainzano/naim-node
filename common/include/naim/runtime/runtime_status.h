@@ -262,6 +262,7 @@ struct RuntimeStatus {
   int data_parallel_size_local_max = 0;
   bool replica_health_managed = false;
   std::int64_t replica_health_unix_ms = 0;
+  bool user_kv_isolation = false;
   int replica_groups_expected = 0;
   int replica_groups_ready = 0;
   int replica_groups_degraded = 0;

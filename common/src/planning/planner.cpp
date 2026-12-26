@@ -296,6 +296,7 @@ const DiskSpec& FindDiskByName(
 void RemoveServingAuthority(std::map<std::string, std::string>& environment) {
   for (const auto* name : {"NAIM_CONTROLLER_URL", "NAIM_HOSTD_CONTROLLER_URL",
                            "NAIM_PLANE_RUNTIME_TOKEN", "NAIM_SKILL_RUNNER_TOKEN",
+                           "NAIM_INFER_KV_KEY",
                            "NAIM_KNOWLEDGE_SERVICE_TOKEN_FILE",
                            "NAIM_VOICE_MAKER_SERVICE_TOKEN_FILE"}) {
     environment.erase(name);
@@ -365,6 +366,13 @@ ComposeService BuildComposeService(
         ? InferenceComponent::Model : InferenceComponent::Worker;
     service.extra_hosts.clear();
     RemoveServingAuthority(service.environment);
+    // Only the Infer proxy needs the derived verification key. It never
+    // receives the controller token and drops the key before model launch.
+    if (instance.role == InstanceRole::Infer && state.protected_plane &&
+        state.inference.runtime_engine == "llama.cpp" && state.inference.enable_prefix_caching) {
+      const auto key = instance.environment.find("NAIM_INFER_KV_KEY");
+      if (key != instance.environment.end()) service.environment.insert(*key);
+    }
     service.environment["HOME"] = "/naim/private";
     service.environment["XDG_CACHE_HOME"] = "/naim/private/model-cache";
     service.environment["VLLM_CACHE_ROOT"] = "/naim/private/model-cache/vllm";

@@ -905,7 +905,9 @@ std::vector<HostAssignment> WithPlaneRuntimeTokens(
         [](const InstanceSpec &instance) {
           return UsesPlaneRuntimeToken(instance.role);
         });
-    if (!uses_token && state.plane_links.empty()) {
+    const bool user_kv = state.protected_plane && state.inference.runtime_engine == "llama.cpp" &&
+                         state.inference.enable_prefix_caching;
+    if (!uses_token && !user_kv && state.plane_links.empty()) {
       continue;
     }
     const std::string token = store->LoadOrCreatePlaneRuntimeToken(

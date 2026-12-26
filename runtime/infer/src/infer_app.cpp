@@ -1,3 +1,4 @@
+#include "naim/runtime/draft_policy.h"
 #include "naim/runtime/infer/app/infer_app.h"
 #include "naim/runtime/infer/app/infer_cli_output_support.h"
 #include "naim/runtime/infer/app/infer_command_line.h"
@@ -19,6 +20,8 @@
 #include "naim/runtime/infer/runtime/vllm_launch_argument_builder.h"
 #include "naim/runtime/infer/runtime/vllm_runtime.h"
 #include "naim/runtime/model_adapter.h"
+#include "naim/runtime/prompt_token_budget.h"
+#include "naim/runtime/prompt_token_budget_error.h"
 #include "naim/runtime/runtime_status.h"
 
 #include <arpa/inet.h>
@@ -37,6 +40,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <syncstream>
 #include <condition_variable>
 #include <cctype>
 #include <csignal>
@@ -184,6 +188,25 @@ bool ProbeUrl(const std::string& url);
 constexpr auto kReplicaProbeInterval = std::chrono::seconds(2);
 constexpr auto kReplicaProbeTimeout = std::chrono::seconds(1);
 constexpr std::size_t kMaxProbeBodyBytes = 65536;
+constexpr auto kGpuDevicesPath = "/__naim/internal/gpu_devices";
+constexpr std::size_t kMaxWorkerPhysicalDevices = 128;
+
+std::vector<std::string> ParseGpuDeviceIds(const std::string& body) {
+  const auto reply = json::parse(body, nullptr, false);
+  if (!reply.is_object() || !reply.contains("devices")) return {};
+  const auto& devices = reply.at("devices");
+  if (!devices.is_array() || devices.size() > kMaxWorkerPhysicalDevices) return {};
+  std::vector<std::string> ids;
+  for (const auto& device : devices) {
+    if (!device.is_string()) return {};
+    const auto& id = device.get_ref<const std::string&>();
+    if (id.size() != 64 || id.find_first_not_of("0123456789abcdef") != std::string::npos) {
+      return {};
+    }
+    ids.push_back(id);
+  }
+  return ids;
+}
 
 bool HasModelList(std::string_view body) {
   const json payload = json::parse(body, nullptr, false);
@@ -230,7 +253,7 @@ bool ProbeReplicaRoute(CURL* curl,
          status == 200;
 }
 
-bool ProbeReplica(const std::string& upstream) {
+bool ProbeReplica(const std::string& upstream, std::vector<std::string>& gpu_devices) {
   // A synchronous DNS resolver cannot honor a timeout with NOSIGNAL enabled.
   static const bool curl_ready = [] {
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
@@ -254,9 +277,18 @@ bool ProbeReplica(const std::string& upstream) {
   const auto last = upstream.find_last_not_of('/');
   const std::string base = upstream.substr(0, last + 1);
   std::string body;
-  return ProbeReplicaRoute(curl.get(), base + "/health", deadline, &body) &&
-         ProbeReplicaRoute(curl.get(), base + "/v1/models", deadline, &body) &&
-         HasModelList(body);
+  if (!ProbeReplicaRoute(curl.get(), base + "/health", deadline, &body) ||
+      !ProbeReplicaRoute(curl.get(), base + "/v1/models", deadline, &body) ||
+      !HasModelList(body)) {
+    return false;
+  }
+  // Optional data. A missing topology must not change worker readiness.
+  const auto topology_deadline =
+      std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
+  if (ProbeReplicaRoute(curl.get(), base + kGpuDevicesPath, topology_deadline, &body)) {
+    gpu_devices = ParseGpuDeviceIds(body);
+  }
+  return true;
 }
 
 // The gateway starts one probe worker for each configured replica.
@@ -284,6 +316,9 @@ class ReplicaHealth final {
       }
       if (observation.healthy) {
         snapshot.ready_upstreams.push_back(upstreams_[index]);
+        if (!observation.gpu_devices.empty()) {
+          snapshot.gpu_devices.emplace(upstreams_[index], observation.gpu_devices);
+        }
       }
     }
     return snapshot;
@@ -300,6 +335,7 @@ class ReplicaHealth final {
     std::chrono::steady_clock::time_point checked_at{};
     std::int64_t unix_ms = 0;
     bool healthy = false;
+    std::vector<std::string> gpu_devices;
   };
 
   explicit ReplicaHealth(std::vector<std::string> upstreams)
@@ -312,7 +348,8 @@ class ReplicaHealth final {
 
   void Run(std::size_t index, std::stop_token stop) {
     while (!stop.stop_requested()) {
-      const bool healthy = ProbeReplica(upstreams_[index]);
+      std::vector<std::string> gpu_devices;
+      const bool healthy = ProbeReplica(upstreams_[index], gpu_devices);
       const auto checked_at = std::chrono::steady_clock::now();
       const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::system_clock::now().time_since_epoch()).count();
@@ -321,7 +358,7 @@ class ReplicaHealth final {
         const std::lock_guard lock(mutex_);
         auto& observation = observations_[index];
         changed = healthy != observation.healthy || observation.unix_ms == 0;
-        observation = {checked_at, unix_ms, healthy};
+        observation = {checked_at, unix_ms, healthy, std::move(gpu_devices)};
       }
       if (changed) {
         std::cerr << "[naim-infer] replica " << upstreams_[index] << " is "
@@ -447,6 +484,7 @@ RuntimeConfig LoadRuntimeConfig(const std::string& path_str) {
   config.raw = root;
   config.instance_name =
       root.value("instance", json::object()).value("name", std::string{});
+  config.protected_plane = plane.value("protected", false);
   config.plane_name = Require<std::string>(plane, "name", "plane");
   config.control_root = Require<std::string>(control, "root", "control");
   config.controller_url = Require<std::string>(control, "controller_url", "control");
@@ -561,6 +599,27 @@ RuntimeConfig LoadRuntimeConfig(const std::string& path_str) {
       config.replica_upstreams.push_back(upstream.get<std::string>());
     }
   }
+  if (config.protected_plane && config.runtime_engine == "llama.cpp" &&
+      config.enable_prefix_caching && config.replica_upstreams.empty()) {
+    const char* key = std::getenv("NAIM_INFER_KV_KEY");
+    config.user_kv_slots = std::make_shared<naim::infer::UserKvSlots>(
+        config.max_num_seqs, key ? key : "");
+    // The local model process does not need the verification key.
+    unsetenv("NAIM_INFER_KV_KEY");
+  }
+  if (config.runtime_engine == "llama.cpp" && !config.speculative_config.empty()) {
+    naim::runtime::ValidateDraftConfig(config.speculative_config);
+    if (config.speculative_config.at("method") == "auto" &&
+        config.speculative_config.at("replica_profiles").size() != config.replica_upstreams.size()) {
+      Throw("Auto drafting requires one profile per upstream");
+    }
+  }
+  const int devices = inference.value("prefill_devices", 0);
+  if (devices < 0 || devices > 1024) {
+    throw std::invalid_argument("invalid prefill_devices");
+  }
+  config.prefill_devices = static_cast<std::size_t>(devices);
+  config.trace_inference = inference.value("trace_inference", false);
   config.gpu_nodes = Require<json>(root, "gpu_nodes", "root");
   config.serving_workers = root.value("serving_workers", config.gpu_nodes);
   return config;
@@ -780,6 +839,7 @@ naim::RuntimeStatus BuildRuntimeStatus(
   status.data_parallel_size_local_max = topology.data_parallel_size_local_max;
   status.replica_health_managed = !config.replica_upstreams.empty();
   status.replica_health_unix_ms = replica_health.observed_at_unix_ms;
+  status.user_kv_isolation = config.user_kv_slots != nullptr;
   status.replica_groups_expected = topology.replica_groups_expected;
   status.replica_groups_ready = topology.replica_groups_ready;
   status.replica_groups_degraded = topology.replica_groups_degraded;
@@ -1136,8 +1196,8 @@ bool RequestWantsStream(const HttpRequest& request) {
   return payload.value("stream", false);
 }
 
-bool SendAll(int fd, const std::string& payload) {
-  const char* data = payload.c_str();
+bool SendAll(int fd, std::string_view payload) {
+  const char* data = payload.data();
   std::size_t remaining = payload.size();
   while (remaining > 0) {
     const ssize_t written = send(fd, data, remaining, MSG_NOSIGNAL);
@@ -1324,13 +1384,23 @@ std::string StreamTimings(const std::string& tail) {
                                                         : std::string{};
 }
 
+constexpr auto kKvProbePath = "/__naim/internal/kv_slots";
+
+std::int64_t RetainedPromptTokenCount(const std::string& timings_json) {
+  const auto timing = naim::infer::ReplicaAffinityRouter::ParseTimings(timings_json);
+  if (!timing || timing->prompt_tokens > INT64_MAX - timing->cached_tokens) return 0;
+  return timing->prompt_tokens + timing->cached_tokens;
+}
+
 bool ProxyHttpRequest(
     const RuntimeConfig& config,
     int client_fd,
     const std::string& request_data,
     const UpstreamTarget& upstream,
     std::string* timings_json,
-    bool* response_started) {
+    bool* response_started,
+    HttpRequest* parsed_request,
+    nlohmann::ordered_json* parsed_body) {
   if (response_started != nullptr) {
     *response_started = false;
   }
@@ -1344,24 +1414,83 @@ bool ProxyHttpRequest(
     SendResponse(client_fd, response);
   };
 
-  HttpRequest request =
-      naim::infer::runtime_support::ParseHttpRequest(request_data);
+  using PhaseClock = std::chrono::steady_clock;
+  const auto worker_start = PhaseClock::now();
+  std::int64_t slot_wait_us = 0;
+  HttpRequest request = parsed_request ? std::move(*parsed_request)
+                                       : naim::infer::runtime_support::ParseHttpRequest(request_data);
   // The interaction layer sets this flag only for a requested reasoning trace
   // on a plane that allows it.
+  std::unique_ptr<naim::infer::UserKvSlots::Lease> kv_lease;
+  if (request.path == kGpuDevicesPath) {
+    // Replica health uses this route on the worker. Block it on the public
+    // gateway. Return only physical identifiers for comparing device sets.
+    if (request.method == "GET" && config.replica_upstreams.empty() &&
+        !config.gpu_device_ids.empty()) {
+      send_response(BuildJsonResponse(200, {{"devices", config.gpu_device_ids}}));
+    } else {
+      send_response(BuildJsonResponse(404, {{"error", "unknown route"}}));
+    }
+    return true;
+  }
+  if (request.path == kKvProbePath) {
+    // The router sends the signed probe directly to a protected worker.
+    // Never proxy this route or disclose an unsigned worker snapshot.
+    if (!config.protected_plane || !config.user_kv_slots ||
+        request.method != "POST" || request.body.size() > 32768) {
+      send_response(BuildJsonResponse(404, {{"error", "unknown route"}}));
+    } else {
+      const auto probe = nlohmann::ordered_json::parse(request.body, nullptr, false);
+      const auto feedback = config.user_kv_slots->Query(probe);
+      if (feedback) {
+        send_response(BuildJsonResponse(200, *feedback));
+      } else {
+        send_response(BuildJsonResponse(403, {{"error", "invalid KV scope"}}));
+      }
+    }
+    return true;
+  }
+
+  const bool read_request = request.method == "GET" || request.method == "HEAD";
+  const bool protected_worker = config.protected_plane && config.runtime_engine == "llama.cpp" &&
+                                config.replica_upstreams.empty();
+  const bool read_route = request.path == "/health" || request.path == "/v1/models" ||
+                          request.path == "/props";
+  const bool post_route = request.method == "POST" &&
+      (request.path == "/v1/chat/completions" || request.path == "/tokenize" ||
+       request.path == "/detokenize" || request.path == "/apply-template");
+  if ((protected_worker && read_request && !read_route) ||
+      (config.user_kv_slots && !read_request && !post_route)) {
+    send_response(BuildJsonResponse(403, {{"error", "unsupported protected runtime route"}}));
+    return true;
+  }
+  bool wants_stream = false;
   bool keep_reasoning = false;
   if (request.method == "POST" && request.path == "/v1/chat/completions") {
-    auto payload = json::parse(request.body);
+    // Schema property order changes the grammar used for constrained decoding.
+    auto payload = parsed_body ? std::move(*parsed_body)
+                               : nlohmann::ordered_json::parse(request.body);
+    wants_stream = payload.value("stream", false);
     const int limit = payload.value("__naim_max_prompt_tokens", 0);
     payload.erase("__naim_max_prompt_tokens");
     keep_reasoning = payload.contains("__naim_include_reasoning") &&
                      payload.at("__naim_include_reasoning") == true;
     payload.erase("__naim_include_reasoning");
-    naim::infer::LlamaPromptCachePolicy{}.ApplyToRequest(config, &payload);
-    request.body = payload.dump();
+    if (config.user_kv_slots) {
+      // A child generation would occupy an unleased slot.
+      if ((payload.contains("n") && payload.at("n") != 1) ||
+          (payload.contains("n_cmpl") && payload.at("n_cmpl") != 1)) {
+        send_response(BuildJsonResponse(400, {{"error", "one completion required per slot"}}));
+        return true;
+      }
+    } else if (config.replica_upstreams.empty()) {
+      payload.erase("__naim_kv_scope");
+      payload.erase("__naim_kv_proof");
+    }
     if (limit > 0) {
       auto token_request = request;
       token_request.path = "/tokenize";
-      json tokenize = {{"messages", payload.at("messages")},
+      nlohmann::ordered_json tokenize = {{"messages", payload.at("messages")},
                        {"add_generation_prompt", true}};
       for (const auto* field :
            {"model", "tools", "chat_template_kwargs", "chat_template",
@@ -1403,11 +1532,26 @@ bool ProxyHttpRequest(
         return true;
       }
     }
+    // A rejected preflight never touches the generation slot.
+    if (config.user_kv_slots) {
+      const auto slot_start = PhaseClock::now();
+      kv_lease = config.user_kv_slots->Acquire(payload, [client_fd] {
+        pollfd event{client_fd, POLLRDHUP, 0};
+        return poll(&event, 1, 0) > 0 &&
+               (event.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)) != 0;
+      });
+      if (!kv_lease) return false;
+      slot_wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                         PhaseClock::now() - slot_start).count();
+    }
+    naim::infer::LlamaPromptCachePolicy{}.ApplyToRequest(config, &payload);
+    request.body = payload.dump();
   }
   // The interaction layer has applied the plane policy for this request.
   // Model launch metadata must not replace that per-request decision here.
   if (request.method == "POST" && request.path == "/v1/chat/completions" &&
-      !RequestWantsStream(request)) {
+      !wants_stream) {
+    const auto engine_start = PhaseClock::now();
     auto response = naim::infer::runtime_support::ForwardHttpRequest(
         request,
         upstream,
@@ -1415,9 +1559,41 @@ bool ProxyHttpRequest(
     if (!response.has_value()) {
       return false;
     }
+    const auto engine_end = PhaseClock::now();
     if (response->content_type.starts_with("application/json")) {
       try {
         json payload = json::parse(response->body);
+        if (payload.contains("timings") && payload.at("timings").is_object()) {
+          auto& timing = payload["timings"];
+          if (config.trace_inference && config.user_kv_slots) {
+            const auto us = [](auto a, auto b) {
+              return std::chrono::duration_cast<std::chrono::microseconds>(b - a).count();
+            };
+            json trace{{"slot_us", slot_wait_us},
+                       {"worker_prepare_us", us(worker_start, engine_start) - slot_wait_us},
+                       {"engine_http_us", us(engine_start, engine_end)}};
+            for (const char* name : {"prompt_n", "prompt_ms", "predicted_ms", "cache_n",
+                                     "naim_engine_queue_ms", "naim_engine_launch_to_prompt_ms",
+                                     "naim_engine_prompt_to_decode_ms", "naim_engine_tail_ms",
+                                     "naim_engine_prefill_batches", "naim_engine_prompt_checkpoints",
+                                     "naim_engine_prompt_checkpoint_ms", "naim_engine_total_ms"}) {
+              if (timing.contains(name) && timing.at(name).is_number()) trace[name] = timing.at(name);
+            }
+            std::osyncstream(std::clog) << "[naim-worker-perf] " << trace.dump() << std::endl;
+          }
+          // Instrumentation is local. Preserve the existing public timing schema.
+          for (auto it = timing.begin(); it != timing.end();) {
+            if (it.key().starts_with("naim_engine_")) it = timing.erase(it);
+            else ++it;
+          }
+        }
+        if (kv_lease && response->status_code == 200 && payload.contains("choices") &&
+            payload.at("choices").is_array() && !payload.at("choices").empty() &&
+            !payload.contains("error")) {
+          kv_lease->Commit(payload.contains("timings")
+                               ? RetainedPromptTokenCount(payload.at("timings").dump())
+                               : 0);
+        }
         if (timings_json != nullptr && payload.contains("timings")) {
           *timings_json = payload.at("timings").dump();
         }
@@ -1441,10 +1617,10 @@ bool ProxyHttpRequest(
     return false;
   }
 
-  std::string proxied_request = ForceConnectionClose(request_data);
-  if (request.method == "POST" && request.path == "/v1/chat/completions") {
-    proxied_request = BuildUpstreamRequest(request, upstream);
-  }
+  const std::string proxied_request =
+      request.method == "POST" && request.path == "/v1/chat/completions"
+          ? BuildUpstreamRequest(request, upstream)
+          : ForceConnectionClose(request_data);
   if (!SendAll(upstream_fd, proxied_request)) {
     std::cerr << "[naim-infer] proxy send failed upstream="
               << upstream.host << ":" << upstream.port << std::endl;
@@ -1478,7 +1654,7 @@ bool ProxyHttpRequest(
       break;
     }
     received_any_response = true;
-    if (timings_json != nullptr) {
+    if (timings_json != nullptr || kv_lease) {
       // The last stream chunk has the timings; keep a bounded tail.
       stream_tail.append(buffer.data(), static_cast<std::size_t>(read_count));
       if (stream_tail.size() > 65536) {
@@ -1486,7 +1662,7 @@ bool ProxyHttpRequest(
       }
     }
     mark_response_started();
-    if (!SendAll(client_fd, std::string(buffer.data(), static_cast<std::size_t>(read_count)))) {
+    if (!SendAll(client_fd, std::string_view(buffer.data(), static_cast<std::size_t>(read_count)))) {
       std::cerr << "[naim-infer] proxy send-to-client failed upstream="
                 << upstream.host << ":" << upstream.port << std::endl;
       shutdown(upstream_fd, SHUT_RDWR);
@@ -1497,8 +1673,13 @@ bool ProxyHttpRequest(
 
   shutdown(upstream_fd, SHUT_RDWR);
   close(upstream_fd);
+  const auto final_timings = StreamTimings(stream_tail);
+  if (kv_lease && stream_tail.find("data: [DONE]") != std::string::npos &&
+      !final_timings.empty()) {
+    kv_lease->Commit(RetainedPromptTokenCount(final_timings));
+  }
   if (timings_json != nullptr) {
-    *timings_json = StreamTimings(stream_tail);
+    *timings_json = final_timings;
   }
   if (!received_any_response) {
     const std::size_t line_end = request_data.find("\r\n");
@@ -2043,6 +2224,75 @@ replica_support::ReplicaHealthSnapshot SnapshotReplicaHealth(const RuntimeConfig
   return ReplicaHealth::For(config.replica_upstreams).Snapshot();
 }
 
+ReplicaAffinityRouter::KvFeedback QueryReplicaKvSlots(
+    const RuntimeConfig& config, const nlohmann::ordered_json& parsed_body,
+    const std::vector<std::string>& candidates,
+    const std::vector<ReplicaAffinityRouter::PrefixPoint>& points) {
+  ReplicaAffinityRouter::KvFeedback result;
+  if (!config.protected_plane || config.runtime_engine != "llama.cpp" ||
+      !config.enable_prefix_caching || candidates.empty() ||
+      points.empty() || points.size() > 1024 || !parsed_body.is_object()) {
+    return result;
+  }
+  const auto scope = parsed_body.find("__naim_kv_scope");
+  const auto proof = parsed_body.find("__naim_kv_proof");
+  if (scope == parsed_body.end() || !scope->is_string() ||
+      proof == parsed_body.end() || !proof->is_string() ||
+      scope->get_ref<const std::string&>().size() != 64 ||
+      proof->get_ref<const std::string&>().size() != 64 ||
+      (parsed_body.contains("cache_prompt") && parsed_body.at("cache_prompt") != true)) {
+    return result;
+  }
+  json prefixes = json::array();
+  for (const auto& point : points) prefixes.push_back(point.hash);
+  const auto body = json{{"__naim_kv_scope", *scope}, {"__naim_kv_proof", *proof},
+                         {"prefixes", std::move(prefixes)}}.dump();
+
+  // Health probes initialize curl before they mark a candidate ready.
+  // Limit the full lookup across all candidates. Scheduling is valid
+  // with an incomplete response. The generation timeout stays separate.
+  const std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
+  if (!curl || curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L) != CURLE_OK ||
+      curl_easy_setopt(curl.get(), CURLOPT_PROXY, "") != CURLE_OK ||
+      curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "http") != CURLE_OK ||
+      curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, WriteProbeBody) != CURLE_OK ||
+      curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, body.c_str()) != CURLE_OK ||
+      curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size())) != CURLE_OK) {
+    return result;
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
+  for (const auto& upstream : candidates) {
+    if (std::chrono::steady_clock::now() >= deadline) break;
+    const auto base = upstream.substr(0, upstream.find_last_not_of('/') + 1);
+    std::string response;
+    if (!ProbeReplicaRoute(curl.get(), base + kKvProbePath, deadline, &response)) continue;
+    const auto snapshot = json::parse(response, nullptr, false);
+    if (!snapshot.is_object()) continue;
+    const auto count = [&](const char* key, std::uint64_t limit) -> std::optional<std::uint64_t> {
+      const auto field = snapshot.find(key);
+      if (field == snapshot.end() || !field->is_number_unsigned()) return std::nullopt;
+      const auto value = field->get<std::uint64_t>();
+      return value <= limit ? std::optional{value} : std::nullopt;
+    };
+    const auto free_slots = count("free_slots", std::max(config.max_num_seqs, 1));
+    const auto warm = count("warm_prefix_count", points.size());
+    const auto busy = count("busy_prefix_count", points.size());
+    const auto measured = count("previous_prompt_tokens", INT64_MAX);
+    if (!free_slots || !warm || !busy || !measured) continue;
+    if ((*warm > 0 && (*free_slots == 0 || *measured == 0)) ||
+        (*warm == 0 && *measured > 0)) {
+      continue;
+    }
+    const auto bytes = [&](std::uint64_t matched) {
+      return matched > 0 ? points[matched - 1].bytes : 0;
+    };
+    result.emplace(upstream, ReplicaAffinityRouter::SlotFeedback{
+        static_cast<int>(*free_slots), bytes(*warm), bytes(*busy),
+        static_cast<std::int64_t>(*measured)});
+  }
+  return result;
+}
+
 UpstreamTarget ParseUpstreamUrl(const std::string& url) {
   return ::ParseHttpUrl(url);
 }
@@ -2053,9 +2303,11 @@ bool ProxyHttpRequest(
     const std::string& request_data,
     const UpstreamTarget& upstream,
     std::string* timings_json,
-    bool* response_started) {
+    bool* response_started,
+    HttpRequest* parsed_request,
+    nlohmann::ordered_json* parsed_body) {
   return ::ProxyHttpRequest(config, client_fd, request_data, upstream, timings_json,
-                            response_started);
+                            response_started, parsed_request, parsed_body);
 }
 
 std::optional<SimpleResponse> ForwardHttpRequest(
@@ -2063,6 +2315,73 @@ std::optional<SimpleResponse> ForwardHttpRequest(
     const UpstreamTarget& upstream,
     int client_fd) {
   return ::ForwardHttpRequest(request, upstream, client_fd);
+}
+
+namespace {
+class WorkerPromptTokenizer final : public naim::runtime::PromptTokenizer {
+ public:
+  WorkerPromptTokenizer(const UpstreamTarget& upstream, int client_fd)
+      : upstream_(upstream), client_fd_(client_fd) {}
+
+  json Tokenize(const json& input) const override {
+    if (input.contains("messages")) {
+      // Use the generation tokenizer, including media and special-token policy.
+      const auto response = ForwardHttpRequest(
+          HttpRequest{"POST", "/v1/chat/completions/input_tokens", {}, input.dump()},
+          upstream_, client_fd_);
+      if (response && response->status_code == 200) {
+        const auto count = json::parse(response->body).at("input_tokens");
+        if (!count.is_number_integer() || count <= 0)
+          throw std::runtime_error("invalid worker token count");
+        return {{"count", count}};
+      }
+      if (!response || response->status_code != 404)
+        throw std::runtime_error("worker token measurement failed");
+    }
+    return Send("POST", "/tokenize", input.dump());
+  }
+
+  json ApplyTemplate(const json& input) const override {
+    return Send("POST", "/apply-template", input.dump());
+  }
+
+  json Properties() const override {
+    return Send("GET", "/props", "");
+  }
+
+ private:
+  json Send(const char* method, const char* path, std::string body) const {
+    const auto response =
+        ForwardHttpRequest(HttpRequest{method, path, {}, std::move(body)},
+                           upstream_, client_fd_);
+    if (!response || response->status_code != 200)
+      throw std::runtime_error("worker tokenizer endpoint unavailable");
+    return json::parse(response->body);
+  }
+
+  const UpstreamTarget& upstream_;
+  int client_fd_;
+};
+}  // namespace
+
+std::optional<SimpleResponse> MeasureLlamaChatTokens(
+    const HttpRequest& request, const UpstreamTarget& upstream, int client_fd,
+    std::atomic<bool>& render_first) {
+  if (request.method != "POST" || request.path != "/tokenize")
+    return std::nullopt;
+  const auto input = json::parse(request.body, nullptr, false);
+  if (!input.is_object() || input.contains("content") ||
+      !input.contains("messages") || !input.at("messages").is_array())
+    return std::nullopt;
+  try {
+    const WorkerPromptTokenizer tokenizer(upstream, client_fd);
+    const auto measured = naim::runtime::PromptTokenBudget(tokenizer).Measure(
+        input, 0, &render_first);
+    return BuildJsonResponse(200, {{"count", measured.count},
+                                   {"max_model_len", measured.model_context}});
+  } catch (const naim::runtime::PromptTokenBudgetError& error) {
+    return BuildJsonResponse(error.status_code, error.payload);
+  }
 }
 
 void SendErrorResponse(int client_fd, int status_code, const std::string& message) {

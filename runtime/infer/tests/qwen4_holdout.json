@@ -1,0 +1,170 @@
+[
+  {
+    "kind": "code",
+    "prompt": "Compute out in Python. Return only a JSON array.\nout = [x % 3 for x in [7, 11, 3]]",
+    "expected": [
+      1,
+      2,
+      0
+    ]
+  },
+  {
+    "kind": "prose",
+    "prompt": "The train was bound for Rome. The dispatcher changed its final destination to Oslo. Return just the final destination as a JSON string.",
+    "expected": "Oslo"
+  },
+  {
+    "kind": "json",
+    "prompt": "There are 7 boxes containing 3 items each. Return JSON with total equal to the item count.",
+    "expected": {
+      "total": 21
+    }
+  },
+  {
+    "kind": "code",
+    "prompt": "Вычисли значение out в Python. Верни только JSON-массив.\nout = [x % 4 for x in [9, 14, 4]]",
+    "expected": [
+      1,
+      2,
+      0
+    ]
+  },
+  {
+    "kind": "prose",
+    "prompt": "Сначала поезд шёл в Омск. После изменения маршрута конечным пунктом стал город Рига. Верни только JSON-строку с названием конечного пункта.",
+    "expected": "Рига"
+  },
+  {
+    "kind": "json",
+    "prompt": "Возьми 9 коробок по 4 предметов. Верни JSON с полем total, равным числу предметов.",
+    "expected": {
+      "total": 36
+    }
+  },
+  {
+    "kind": "code",
+    "prompt": "Compute out in Python. Return only a JSON array.\nout = [x % 5 for x in [11, 17, 5]]",
+    "expected": [
+      1,
+      2,
+      0
+    ]
+  },
+  {
+    "kind": "prose",
+    "prompt": "The train was bound for Rome. The dispatcher changed its final destination to Madrid. Return just the final destination as a JSON string.",
+    "expected": "Madrid"
+  },
+  {
+    "kind": "json",
+    "prompt": "There are 11 boxes containing 5 items each. Return JSON with total equal to the item count.",
+    "expected": {
+      "total": 55
+    }
+  },
+  {
+    "kind": "code",
+    "prompt": "Вычисли значение out в Python. Верни только JSON-массив.\nout = [x % 6 for x in [13, 20, 6]]",
+    "expected": [
+      1,
+      2,
+      0
+    ]
+  },
+  {
+    "kind": "prose",
+    "prompt": "Сначала поезд шёл в Омск. После изменения маршрута конечным пунктом стал город Париж. Верни только JSON-строку с названием конечного пункта.",
+    "expected": "Париж"
+  },
+  {
+    "kind": "json",
+    "prompt": "Возьми 13 коробок по 6 предметов. Верни JSON с полем total, равным числу предметов.",
+    "expected": {
+      "total": 78
+    }
+  },
+  {
+    "kind": "code",
+    "prompt": "Compute out in Python. Return only a JSON array.\nout = [x % 7 for x in [15, 23, 7]]",
+    "expected": [
+      1,
+      2,
+      0
+    ]
+  },
+  {
+    "kind": "prose",
+    "prompt": "The train was bound for Rome. The dispatcher changed its final destination to Lima. Return just the final destination as a JSON string.",
+    "expected": "Lima"
+  },
+  {
+    "kind": "json",
+    "prompt": "There are 15 boxes containing 7 items each. Return JSON with total equal to the item count.",
+    "expected": {
+      "total": 105
+    }
+  },
+  {
+    "kind": "code",
+    "prompt": "Вычисли значение out в Python. Верни только JSON-массив.\nout = [x % 8 for x in [17, 26, 8]]",
+    "expected": [
+      1,
+      2,
+      0
+    ]
+  },
+  {
+    "kind": "prose",
+    "prompt": "Сначала поезд шёл в Омск. После изменения маршрута конечным пунктом стал город Киев. Верни только JSON-строку с названием конечного пункта.",
+    "expected": "Киев"
+  },
+  {
+    "kind": "json",
+    "prompt": "Возьми 17 коробок по 8 предметов. Верни JSON с полем total, равным числу предметов.",
+    "expected": {
+      "total": 136
+    }
+  },
+  {
+    "kind": "code",
+    "prompt": "Compute out in Python. Return only a JSON array.\nout = [x % 9 for x in [19, 29, 9]]",
+    "expected": [
+      1,
+      2,
+      0
+    ]
+  },
+  {
+    "kind": "prose",
+    "prompt": "The train was bound for Rome. The dispatcher changed its final destination to Perth. Return just the final destination as a JSON string.",
+    "expected": "Perth"
+  },
+  {
+    "kind": "json",
+    "prompt": "There are 19 boxes containing 9 items each. Return JSON with total equal to the item count.",
+    "expected": {
+      "total": 171
+    }
+  },
+  {
+    "kind": "code",
+    "prompt": "Вычисли значение out в Python. Верни только JSON-массив.\nout = [x % 10 for x in [21, 32, 10]]",
+    "expected": [
+      1,
+      2,
+      0
+    ]
+  },
+  {
+    "kind": "prose",
+    "prompt": "Сначала поезд шёл в Омск. После изменения маршрута конечным пунктом стал город Токио. Верни только JSON-строку с названием конечного пункта.",
+    "expected": "Токио"
+  },
+  {
+    "kind": "json",
+    "prompt": "Возьми 21 коробок по 10 предметов. Верни JSON с полем total, равным числу предметов.",
+    "expected": {
+      "total": 210
+    }
+  }
+]

@@ -72,7 +72,7 @@ class InteractionRuntimeServer final {
       const std::string& controller_path) const;
   RuntimeExecution BuildRuntimeExecution(const HttpRequest& request) const;
   std::optional<RuntimeExecution> TryBuildWrappedRuntimeExecution(
-      const std::string& body) const;
+      const HttpRequest& request) const;
   RuntimeExecution BuildDirectRuntimeExecution(const HttpRequest& request) const;
   int ResolveExplicitSkillsForDirectExecution(
       const naim::controller::PlaneInteractionResolution& resolution,

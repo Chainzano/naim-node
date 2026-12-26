@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -82,6 +83,37 @@ void AddUniqueReason(std::vector<std::string>* reasons, const std::string& reaso
 }
 
 }  // namespace
+
+std::size_t CountReplicaGpuGroups(const ReplicaHealthSnapshot& health,
+                                 const std::vector<std::string>& candidates) {
+  if (candidates.size() < 2) return 1;
+  std::vector<std::size_t> roots(candidates.size());
+  std::iota(roots.begin(), roots.end(), 0);
+  const auto find_root = [&](std::size_t index) {
+    while (index != roots[index]) {
+      roots[index] = roots[roots[index]];
+      index = roots[index];
+    }
+    return index;
+  };
+  std::unordered_map<std::string, std::size_t> first_device_use;
+  std::size_t groups = candidates.size();
+  for (std::size_t index = 0; index < candidates.size(); ++index) {
+    const auto entry = health.gpu_devices.find(candidates[index]);
+    if (entry == health.gpu_devices.end() || entry->second.empty()) return 1;
+    for (const auto& device : entry->second) {
+      const auto [first, inserted] = first_device_use.try_emplace(device, index);
+      if (inserted) continue;
+      const auto current_root = find_root(index);
+      const auto earlier_root = find_root(first->second);
+      if (current_root != earlier_root) {
+        roots[current_root] = earlier_root;
+        --groups;
+      }
+    }
+  }
+  return groups;
+}
 
 ReplicaHealthSnapshot LoadReplicaHealthSnapshot(const RuntimeConfig& config) {
   if (config.replica_upstreams.empty()) {

@@ -1,0 +1,236 @@
+[
+  {
+    "kind": "code",
+    "prompt": "For the Python 3 code below, give the final value of out. Return only a JSON array, with no Markdown or explanation.\nxs = [3, 1, 4, 1, 5]\nout = [x + i for i, x in enumerate(xs) if (x + i) % 2 == 0]",
+    "expected": [
+      2,
+      6,
+      4
+    ]
+  },
+  {
+    "kind": "code",
+    "prompt": "Укажите итоговое значение out в Python 3. Верните только массив JSON без пояснений и Markdown.\nrows = [[1], [2]]\nout = rows.copy()\nrows[0].append(3)\nrows[1] = [4]\nout.append([5])",
+    "expected": [
+      [
+        1,
+        3
+      ],
+      [
+        2
+      ],
+      [
+        5
+      ]
+    ]
+  },
+  {
+    "kind": "json",
+    "prompt": "Expenses are 24, 19, and 31 units. The budget is 100 units. Return only a JSON object with two integer values. Use the key spent for the total expense and remaining for the budget minus the expense.",
+    "expected": {
+      "spent": 74,
+      "remaining": 26
+    }
+  },
+  {
+    "kind": "json",
+    "prompt": "Даны заявки: M4 — открыта, 5 баллов; A2 — закрыта, 9; B7 — открыта, 2; C5 — открыта, 5. Выберите открытые заявки с баллом не ниже 4. Отсортируйте коды по возрастанию. Верните только массив строк JSON.",
+    "expected": [
+      "C5",
+      "M4"
+    ]
+  },
+  {
+    "kind": "prose",
+    "prompt": "Extract the name of the person who currently approves the invoice. The schedule says: Maya approved the draft. Ari checks the final totals. Noel was to approve the invoice, but Kai took over that responsibility after Noel left. Return only a JSON string containing the exact name from the text.",
+    "expected": "Kai"
+  },
+  {
+    "kind": "prose",
+    "prompt": "Прочитайте запись: «В понедельник груз направлялся в Тулу. Ночью адрес сменили на Орёл. В среду подтвердили получение по новому адресу». Укажите город, где подтвердили получение. Верните только строку JSON с названием в именительном падеже.",
+    "expected": "Орёл"
+  },
+  {
+    "kind": "code",
+    "prompt": "For the JavaScript code below, give the final value of out. Return only a JSON array, with no Markdown or explanation.\nconst x = [2, 4, 6, 8];\nconst y = x.splice(1, 2, 5);\nconst out = [...y.reverse(), ...x];",
+    "expected": [
+      6,
+      4,
+      2,
+      5,
+      8
+    ]
+  },
+  {
+    "kind": "code",
+    "prompt": "Укажите итоговое значение out в Python 3. Верните только строку JSON без пояснений и Markdown.\ns = 'абвгде'\nout = s[-2:0:-2] + s[:1]",
+    "expected": "два"
+  },
+  {
+    "kind": "json",
+    "prompt": "Eight crates hold 12 units each. A shipment takes 29 units. The remaining units go into new boxes holding at most 10 units each. Return only a JSON object with exactly three integer fields: unitsLeft, fullBoxes, partialBoxUnits. Count only the full boxes in fullBoxes.",
+    "expected": {
+      "unitsLeft": 67,
+      "fullBoxes": 6,
+      "partialBoxUnits": 7
+    }
+  },
+  {
+    "kind": "json",
+    "prompt": "Дан журнал в порядке записи: A:2, B:4, A:7, C:1, B:0. Для каждого кода оставьте последнее записанное число, включая ноль. Верните только объект JSON с ключами A, B и C и целыми числами.",
+    "expected": {
+      "A": 7,
+      "B": 0,
+      "C": 1
+    }
+  },
+  {
+    "kind": "prose",
+    "prompt": "A sign says: The east door is only for staff. Before 17:00 visitors use the west door. From 17:00 they use the north door. The south door is closed all day. Which door should a visitor use at 17:00? Return only a lowercase JSON string with the single word from the sign that identifies the door.",
+    "expected": "north"
+  },
+  {
+    "kind": "prose",
+    "prompt": "В записке сказано: «Пакет K1 лежит в ящике 8. Пакет K2 переместили из ящика 6 в ящик 4. Ящик 6 теперь пуст». Укажите номер ящика, в котором сейчас лежит K2. Верните только целое число в формате JSON.",
+    "expected": 4
+  },
+  {
+    "kind": "code",
+    "prompt": "For the Python 3 code below, give the final value of out. Return only a JSON object, with no Markdown or explanation.\nd = {'a': 1, 'b': 2, 'c': 3}\nout = {k: v * v for k, v in d.items() if v != 2}\nout['a'] += out.pop('c')\nout['d'] = len(d)",
+    "expected": {
+      "a": 10,
+      "d": 3
+    }
+  },
+  {
+    "kind": "code",
+    "prompt": "Укажите итоговое значение out в JavaScript. Верните только массив JSON без пояснений и Markdown.\nconst nums = [0, 3, 1, 4];\nconst out = nums.slice(1).map((n, i) => n - i).filter(n => n !== 0);",
+    "expected": [
+      3,
+      2
+    ]
+  },
+  {
+    "kind": "json",
+    "prompt": "A tank starts at 90 liters. The first pump removes one third of the initial water. The second removes one quarter of what is left. Return only a JSON number for the liters left after both pumps.",
+    "expected": 45
+  },
+  {
+    "kind": "json",
+    "prompt": "Товар стоил 2400 рублей. Сначала его цену повысили на 25%, затем снизили на 20% от новой цены. Доставка стоит 160 рублей. Верните только целое число JSON: итоговую стоимость с доставкой.",
+    "expected": 2560
+  },
+  {
+    "kind": "prose",
+    "prompt": "The instructions say: Keep samples A and B in the cabinet. Before lunch move B to the freezer. After lunch move A to the freezer and B to the bench. Which sample is in the freezer after lunch? Return only a JSON string with its label.",
+    "expected": "A"
+  },
+  {
+    "kind": "prose",
+    "prompt": "В расписании указано: встреча 12 мая в Сосновке отменена. На 13 мая назначили встречу в Берёзовке. Её перенесли на 14 мая, место осталось прежним. Верните только объект JSON с полями day (целое число) и place (точное название населённого пункта в именительном падеже).",
+    "expected": {
+      "day": 14,
+      "place": "Берёзовка"
+    }
+  },
+  {
+    "kind": "code",
+    "prompt": "For the Python 3 code below, give the final value of out. Return only a JSON number, with no Markdown or explanation.\nout = 0\nfor n in [2, 6, 9, 3, 8]:\n    if n % 3 == 0:\n        continue\n    out += n\n    if out >= 8:\n        break\nelse:\n    out += 100",
+    "expected": 10
+  },
+  {
+    "kind": "code",
+    "prompt": "Укажите итоговое значение out в Python 3. Верните только массив JSON без пояснений и Markdown.\nxs = [10, 11, 12, 13]\nout = []\nfor i in range(len(xs) - 1, 0, -1):\n    out.append(xs[i] - xs[i - 1] + i)",
+    "expected": [
+      4,
+      3,
+      2
+    ]
+  },
+  {
+    "kind": "json",
+    "prompt": "Convert these records to JSON: P has values 3 and 5, Q has one value 8, and R has no values. Discard codes with fewer than two values. Use the code as the key and its list of values, in the same order, as the value. Return only the JSON object.",
+    "expected": {
+      "P": [
+        3,
+        5
+      ]
+    }
+  },
+  {
+    "kind": "json",
+    "prompt": "Машина проходит 60 км за первый час и 90 км за следующие полтора часа. Стоянка после этого занимает полчаса. Верните только объект JSON с целыми полями distanceKm (путь в км) и averageKmh (средняя скорость в км/ч за всё время, включая стоянку).",
+    "expected": {
+      "distanceKm": 150,
+      "averageKmh": 50
+    }
+  },
+  {
+    "kind": "prose",
+    "prompt": "The first bulletin named Row 9 as the start of the inspection. The correction changed the starting row to 6 and kept the end at Row 12, inclusive. Row 8 is inaccessible and must be skipped. Return only a JSON array of the row numbers to inspect, in ascending order.",
+    "expected": [
+      6,
+      7,
+      9,
+      10,
+      11,
+      12
+    ]
+  },
+  {
+    "kind": "prose",
+    "prompt": "В журнале всё время местное. Курьер выехал в 09:35. Прибыл в 10:17 и передал конверт в 10:24. Заказ закрыли в 11:00. Верните только строку JSON со временем передачи конверта в формате ЧЧ:ММ.",
+    "expected": "10:24"
+  },
+  {
+    "kind": "code",
+    "prompt": "For the Python 3 code below, give the final value of out. Return only a JSON string, with no Markdown or explanation.\nparts = 'red//blue/green/'.split('/')\nout = '-'.join(p[:2].upper() for p in parts[::-1] if p)",
+    "expected": "GR-BL-RE"
+  },
+  {
+    "kind": "code",
+    "prompt": "Укажите итоговое значение out в JavaScript. Верните только целое число JSON без пояснений и Markdown.\nconst rows = [{n: 2, ok: true}, {n: 9, ok: false}, {n: 4, ok: true}];\nconst out = rows.filter(r => r.ok).reduce((a, r) => a * r.n, 3);",
+    "expected": 24
+  },
+  {
+    "kind": "json",
+    "prompt": "Multiply the minutes by the rate for each worker and add both products. Worker A ran for 14 minutes at 7 units per minute. Worker B ran for 9 minutes at 11 units per minute. Return only the total as a JSON number.",
+    "expected": 197
+  },
+  {
+    "kind": "json",
+    "prompt": "Даны три комнаты: Z2 вмещает 6 человек, B1 — 12, A3 — 6. Упорядочите комнаты по вместимости от большей к меньшей. При равной вместимости поставьте код с меньшей буквой первым. Верните только массив строк JSON с кодами.",
+    "expected": [
+      "B1",
+      "A3",
+      "Z2"
+    ]
+  },
+  {
+    "kind": "prose",
+    "prompt": "The delivery note authorizes only Sam and Inez to sign. Sam is absent. Gil can take a photograph. Tara can open the gate. Who can sign today? Return only a JSON string containing the exact name from the note.",
+    "expected": "Inez"
+  },
+  {
+    "kind": "prose",
+    "prompt": "В памятке сказано: «Образец 21 хранится в синем контейнере. Образец 22 раньше лежал в красном контейнере, но теперь находится в белом. Красный контейнер закрыт. В зелёном контейнере лежит образец 23». Верните только строку JSON с цветом контейнера для образца 22 в форме «белый», «красный», «синий» или «зелёный».",
+    "expected": "белый"
+  },
+  {
+    "kind": "code",
+    "prompt": "For the JavaScript code below, give the final value of out. Return only a JSON object, with no Markdown or explanation.\nconst x = {a: 2, b: 5};\nconst out = {...x, b: x.a + x.b};\nx.a = 9;\ndelete out.a;\nout.c = x.a - out.b;",
+    "expected": {
+      "b": 7,
+      "c": 2
+    }
+  },
+  {
+    "kind": "code",
+    "prompt": "Укажите итоговое значение out в Python 3. Верните только объект JSON без пояснений и Markdown.\ntext = 'АБРАКАДАБРА'\nout = {}\nfor ch in text:\n    if ch in 'АРД':\n        out[ch] = out.get(ch, 0) + 1",
+    "expected": {
+      "А": 5,
+      "Р": 2,
+      "Д": 1
+    }
+  }
+]

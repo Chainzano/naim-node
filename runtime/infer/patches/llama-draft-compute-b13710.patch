@@ -1,0 +1,130 @@
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -151,6 +151,50 @@
+ 
+     const int row = blockIdx.x;
+     const int tid = threadIdx.x;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    // Scan high bins first. Each warp contributes one subtotal.
++    static_assert(BLOCK_SIZE == NBINS && BLOCK_SIZE == 256, "expected eight warps");
++    constexpr unsigned mask = 0xffffffffu;
++    __shared__ int totals[8];
++    const int lane = tid % 32;
++    const int warp = tid / 32;
++    int count = 0;
++    const int * bins = block_histograms + (size_t) row * blocks_per_row * NBINS + tid;
++    if (blocks_per_row == 64) {
++        #pragma unroll
++        for (int b = 0; b < 64; ++b) {
++            count += bins[b * NBINS];
++        }
++    } else {
++        for (int b = 0; b < blocks_per_row; ++b) {
++            count += bins[b * NBINS];
++        }
++    }
++    int inclusive = count;
++    for (int offset = 1; offset < 32; offset *= 2) {
++        const int other = __shfl_down_sync(mask, inclusive, offset);
++        if (lane + offset < 32) {
++            inclusive += other;
++        }
++    }
++    if (lane == 0) {
++        totals[warp] = inclusive;
++    }
++    __syncthreads();
++    int higher = inclusive - count;
++    #pragma unroll
++    for (int w = 1; w < 8; ++w) {
++        higher += w > warp ? totals[w] : 0;
++    }
++    // Read the incoming rank before any warp writes the next pass.
++    const int rank = states[row].rank;
++    __syncthreads();
++    if (higher < rank && rank - higher <= count) {
++        states[row].rank = rank - higher;
++        states[row].prefix |= (uint32_t) tid << shift;
++        states[row].prefix_mask |= (uint32_t) (NBINS - 1) << shift;
++    }
++#else
+     __shared__ int histogram[NBINS];
+ 
+     int count = 0;
+@@ -171,6 +215,7 @@
+         state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+         states[row] = state;
+     }
++#endif
+ }
+ 
+ template<int BLOCK_SIZE, int RADIX_BITS>
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -14,6 +14,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+ #include <iomanip>
+@@ -1790,13 +1791,57 @@
+             std::vector<float>   probs;
+             std::vector<int32_t> sorted_idx;
+ 
++            // Maximize the expected number of consecutive matches under the
++            // selector distribution. Keep the target sampler authoritative.
++            static const bool lookahead = [] {
++                const char * flag = std::getenv("NAIM_DRAFT_LOOKAHEAD");
++                return flag && std::strcmp(flag, "1") == 0;
++            }();
++            std::vector<int32_t> path;
++            if (lookahead && !sample && dp.temp <= 0.0f && params.p_min <= 0.0f &&
++                    selector_top_k > 1 && selector_top_k <= 64 && n_block_tokens <= 64) {
++                const int k = selector_top_k;
++                path.resize((size_t) n_block_tokens * k);
++                std::vector<float> future(k, 0.0f), current(k);
++                for (int i = n_block_tokens - 1; i >= 1; --i) {
++                    const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
++                    for (int prev = 0; prev < (i == 1 ? 1 : k); ++prev) {
++                        const float * scores = row + k + prev * k;
++                        const float peak = *std::max_element(scores, scores + k);
++                        if (!std::isfinite(peak)) {
++                            path.clear();
++                            break;
++                        }
++                        float best = -1.0f;
++                        float sum = 0.0f;
++                        for (int j = 0; j < k; ++j) {
++                            const float weight = std::exp(scores[j] - peak);
++                            sum += weight;
++                            const float value = weight * (1.0f + future[j]);
++                            if (value > best) {
++                                best = value;
++                                path[i * k + prev] = j;
++                            }
++                        }
++                        if (!std::isfinite(sum)) {
++                            path.clear();
++                            break;
++                        }
++                        current[prev] = best / sum;
++                    }
++                    if (path.empty()) {
++                        break;
++                    }
++                    future.swap(current);
++                }
++            }
+             int32_t predecessor = 0;
+             for (int32_t i = 1; i < n_block_tokens; ++i) {
+                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                 const int32_t top_k = selector_top_k;
+                 const float * scores = row + top_k + (size_t) predecessor * top_k;
+ 
+-                predecessor = (int32_t) std::distance(scores,
++                predecessor = !path.empty() ? path[i * top_k + predecessor] : (int32_t) std::distance(scores,
+                         std::max_element(scores, scores + top_k));
+                 if (params.p_min > 0.0f || sample) {
+                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))

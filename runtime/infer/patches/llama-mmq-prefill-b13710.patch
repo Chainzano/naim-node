@@ -1,0 +1,92 @@
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -792,6 +792,14 @@
+     }
+ }
+ 
++inline bool ggml_cuda_mmq_prefill_tiling_enabled() {
++    static const bool enabled = [] {
++        const char * value = std::getenv("GGML_CUDA_MMQ_PREFILL_TILING");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    return enabled;
++}
++
+ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
+ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+     const int id = ggml_cuda_get_device();
+@@ -856,7 +864,15 @@
+     const bool tiles_by_col = args.ids_dst && ggml_cuda_mm_ids_tiles_by_col(args.nchannels_x, args.ncols_dst, J);
+ 
+     const int k_chunks = (args.ncols_x + config.K_vram - 1) / config.K_vram;
+-#ifdef GGML_USE_HIP
++    const int nwork = ntiles_dst * k_chunks; // Maximum number of CUDA blocks that can do useful work.
++    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && (tiles_by_col || tiles_efficiency_percent >= 90) ? ntiles_dst : std::min(stream_k_blocks, nwork);
++    if (multi_block_cu && ntiles_dst < nsm) {
++        // Use a 512-thread budget per CU when the tiles do not fill the device.
++        nblocks_stream_k = std::min(nwork, nsm * std::max(1, 512 / config.nthreads));
++    }
++
++#if defined(GGML_USE_HIP)
++    constexpr bool can_force_tiling = true;
+     // Use tiling when Stream-K is unlikely to improve performance:
+     // Prefer tiling after one full wave for per-column tiles and two waves for other layouts.
+     // With few K chunks per tile, the extra parallelism of Stream-K is not needed.
+@@ -865,27 +881,40 @@
+          tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
+          k_chunks <= config.occupancy * tiles_nwaves);
+ 
+-    if (force_tiling && block_nums_xy_tiling.y <= 65535) {
+-        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, true>), nbytes_shared);
+-        mul_mat_q<type, J, fallback, prec_src1, has_fusion, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+-            (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
+-             args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+-             blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+-             channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+-             sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+-             ntj_fd, make_uint3(0, 0, 0), args.type_dst);
+-        return;
++#elif !defined(GGML_USE_MUSA)
++#ifdef __CUDA_ARCH_LIST__
++    constexpr bool has_sm12x = ggml_cuda_has_arch(GGML_CUDA_CC_BLACKWELL) || ggml_cuda_has_arch(GGML_CUDA_CC_GB10);
++#else
++    constexpr bool has_sm12x = true;
++#endif
++    constexpr bool can_force_tiling = has_sm12x && !has_fusion && !fallback && J == 128 && prec_src1 == GGML_PREC_Q8 &&
++        (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0);
++    // One Stream-K block per tile already covers the full K range. Tiling keeps that reduction order
++    // and removes the Stream-K partition and tile index calculations.
++    const bool force_tiling = can_force_tiling && nblocks_stream_k == ntiles_dst && args.ncols_dst >= 256 &&
++        !args.ids_dst && ntzw == 1 && (cc == GGML_CUDA_CC_BLACKWELL || cc == GGML_CUDA_CC_GB10) &&
++        ggml_cuda_highest_compiled_arch(cc) == cc && ggml_cuda_mmq_prefill_tiling_enabled();
++#else
++    constexpr bool can_force_tiling = false;
++    constexpr bool force_tiling = false;
++#endif
++
++    if constexpr (can_force_tiling) {
++        if (force_tiling && block_nums_xy_tiling.y <= 65535) {
++            CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, true>), nbytes_shared);
++            mul_mat_q<type, J, fallback, prec_src1, has_fusion, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
++                (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
++                 args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
++                 blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
++                 channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
++                 sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
++                 ntj_fd, make_uint3(0, 0, 0), args.type_dst);
++            return;
++        }
+     }
+-#endif // GGML_USE_HIP
+ 
+     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
+ 
+-    const int nwork = ntiles_dst * k_chunks; // Maximum number of CUDA blocks that can do useful work.
+-    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && (tiles_by_col || tiles_efficiency_percent >= 90) ? ntiles_dst : std::min(stream_k_blocks, nwork);
+-    if (multi_block_cu && ntiles_dst < nsm) {
+-        // Use a 512-thread budget per CU when the tiles do not fill the device.
+-        nblocks_stream_k = std::min(nwork, nsm * std::max(1, 512 / config.nthreads));
+-    }
+     const dim3 block_nums_stream_k(nblocks_stream_k, 1, 1);
+ 
+     // If a block works on several tiles, the column tiles go outermost.

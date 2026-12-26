@@ -8,6 +8,36 @@ set(NAIM_CUDA_NVCC_JOBS "1" CACHE STRING
 option(NAIM_ENABLE_LLAMA_RUNTIME
        "Configure llama.cpp and inference runtime targets"
        ON)
+option(NAIM_LLAMA_CPP_ADAPTIVE_SCHEDULING
+       "Build the optional NAIM scheduling patch for llama.cpp b13710"
+       OFF)
+option(NAIM_LLAMA_CPP_DRAFT_COMPUTE
+       "Enable the experimental b13710 radix and draft selector patch"
+       OFF)
+option(NAIM_LLAMA_CPP_DRAFT_GPU
+       "Build optional b13710 fused draft convolution and GPU path selection"
+       OFF)
+option(NAIM_LLAMA_CPP_MMQ_PREFILL
+       "Build optional b13710 full-tile prefill kernels for SM 120 and SM 121"
+       OFF)
+if(NAIM_LLAMA_CPP_MMQ_PREFILL AND NOT NAIM_LLAMA_CPP_ADAPTIVE_SCHEDULING)
+  message(FATAL_ERROR "NAIM_LLAMA_CPP_MMQ_PREFILL requires NAIM_LLAMA_CPP_ADAPTIVE_SCHEDULING.")
+endif()
+option(NAIM_LLAMA_CPP_MMQ_STORE
+       "Build experimental b13710 SM120 dense Q8_0 direct stores"
+       OFF)
+if(NAIM_LLAMA_CPP_DRAFT_GPU AND NOT NAIM_LLAMA_CPP_DRAFT_COMPUTE)
+  message(FATAL_ERROR "NAIM_LLAMA_CPP_DRAFT_GPU requires NAIM_LLAMA_CPP_DRAFT_COMPUTE.")
+endif()
+if(NAIM_LLAMA_CPP_MMQ_STORE AND NOT NAIM_LLAMA_CPP_ADAPTIVE_SCHEDULING)
+  message(FATAL_ERROR "NAIM_LLAMA_CPP_MMQ_STORE requires NAIM_LLAMA_CPP_ADAPTIVE_SCHEDULING.")
+endif()
+if(NAIM_LLAMA_CPP_DRAFT_COMPUTE AND NOT NAIM_LLAMA_CPP_ADAPTIVE_SCHEDULING)
+  message(FATAL_ERROR "NAIM_LLAMA_CPP_DRAFT_COMPUTE requires NAIM_LLAMA_CPP_ADAPTIVE_SCHEDULING.")
+endif()
+if(NAIM_LLAMA_CPP_ADAPTIVE_SCHEDULING AND NOT NAIM_ENABLE_LLAMA_RUNTIME)
+  message(FATAL_ERROR "NAIM_LLAMA_CPP_ADAPTIVE_SCHEDULING requires NAIM_ENABLE_LLAMA_RUNTIME.")
+endif()
 option(NAIM_ENABLE_TESTS "Build tests" ON)
 if(NAIM_ENABLE_TESTS)
   # Root scope so CTestTestfile.cmake is generated at the build root with
@@ -142,7 +172,7 @@ if(NAIM_ENABLE_LLAMA_RUNTIME)
 
   set(NAIM_LLAMA_CPP_GIT_REPOSITORY "https://github.com/ggml-org/llama.cpp.git" CACHE STRING
       "llama.cpp repository of NAIM_LLAMA_CPP_GIT_TAG. A hardware-specific build can pin a fork, for example the Strix Halo Vulkan build (docs: runtime/infer/draft-vocab/README.md)")
-  set(NAIM_LLAMA_CPP_GIT_TAG "a274a3948fa5c917d54a3f28fe8af74bca513688" CACHE STRING
+  set(NAIM_LLAMA_CPP_GIT_TAG "5090ef2882aa8c665218b633b840ef48afd186c0" CACHE STRING
       "Pinned llama.cpp revision used for naim runtime binaries")
   set(NAIM_LLAMA_CPP_SOURCE_DIR "" CACHE PATH
       "Optional local llama.cpp source directory override for naim runtime binaries")
@@ -385,10 +415,16 @@ if(NAIM_ENABLE_LLAMA_RUNTIME)
   configure_file_in(${PROJECT_NAME} "${CMAKE_CURRENT_SOURCE_DIR}/runtime/maglev-service/Dockerfile")
   configure_file_in(${PROJECT_NAME} "${CMAKE_CURRENT_SOURCE_DIR}/runtime/connector-server/Dockerfile")
 
+  set(_naim_llama_populate_args "")
+  if(NAIM_LLAMA_CPP_ADAPTIVE_SCHEDULING)
+    # Fetch the source without adding its CMakeLists.txt.
+    list(APPEND _naim_llama_populate_args SOURCE_SUBDIR .naim-source-only)
+  endif()
   if(NAIM_LLAMA_CPP_SOURCE_DIR AND EXISTS "${NAIM_LLAMA_CPP_SOURCE_DIR}/CMakeLists.txt")
     FetchContent_Declare(
       llama_cpp
       SOURCE_DIR "${NAIM_LLAMA_CPP_SOURCE_DIR}"
+      ${_naim_llama_populate_args}
     )
   else()
     FetchContent_Declare(
@@ -397,9 +433,27 @@ if(NAIM_ENABLE_LLAMA_RUNTIME)
       GIT_TAG ${NAIM_LLAMA_CPP_GIT_TAG}
       GIT_SHALLOW TRUE
       GIT_PROGRESS TRUE
+      ${_naim_llama_populate_args}
     )
   endif()
   FetchContent_MakeAvailable(llama_cpp)
+
+  if(NAIM_LLAMA_CPP_ADAPTIVE_SCHEDULING)
+    include(cmake/NaimLlamaAdaptiveScheduling.cmake)
+    naim_stage_llama_adaptive_scheduling("${llama_cpp_SOURCE_DIR}" llama_cpp_SOURCE_DIR)
+    add_subdirectory("${llama_cpp_SOURCE_DIR}" "${llama_cpp_BINARY_DIR}")
+    if(TARGET server-context AND CMAKE_DL_LIBS)
+      # The optional GPU load probe resolves NVML at runtime.
+      target_link_libraries(server-context PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+
+    if(NAIM_ENABLE_TESTS)
+      add_executable(naim-llama-adaptive-scheduling-tests
+        "${llama_cpp_SOURCE_DIR}/tests/test-server-adaptive-scheduling.cpp")
+      naim_enable_strict_warnings(naim-llama-adaptive-scheduling-tests)
+      add_test(NAME infer-llama-adaptive-scheduling COMMAND naim-llama-adaptive-scheduling-tests)
+    endif()
+  endif()
   if(TARGET ggml-vulkan)
     # The pinned backend finds these headers but does not attach their include path.
     target_link_libraries(ggml-vulkan PRIVATE SPIRV-Headers::SPIRV-Headers)

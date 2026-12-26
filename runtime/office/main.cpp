@@ -38,6 +38,7 @@ int RunOffice() {
   config.db_path = GetEnvOr("NAIM_OFFICE_DB_PATH", "/naim/private/office.sqlite");
   config.status_path =
       GetEnvOr("NAIM_OFFICE_RUNTIME_STATUS_PATH", "/naim/private/office-runtime-status.json");
+  config.listen_host = GetEnvOr("NAIM_OFFICE_LISTEN_HOST", config.listen_host.c_str());
   config.port = std::stoi(GetEnvOr("NAIM_OFFICE_PORT", "18160"));
   const auto office = nlohmann::json::parse(GetEnvOr("NAIM_OFFICE_CONFIG_JSON", "{}"));
   config.office = naim::office::OfficeConfig::FromJson(

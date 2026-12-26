@@ -1,7 +1,11 @@
 #include "naim/runtime/infer/runtime/infer_readiness_policy.h"
 #include "naim/runtime/infer/runtime/infer_replica_support.h"
 #include "naim/runtime/infer/runtime/llama_prompt_cache_policy.h"
+#include "naim/runtime/infer/runtime/replica_affinity_router.h"
 #include "naim/runtime/infer/runtime/vllm_launch_argument_builder.h"
+
+#include "naim/security/crypto_utils.h"
+#include "naim/state/plane_runtime_token.h"
 
 #include <algorithm>
 #include <chrono>
@@ -102,6 +106,26 @@ void LlamaGatewayTopologyUsesObservedHealth() {
              full.api_endpoints_ready == 2 && full.degraded_reasons.empty(),
          "both healthy endpoints restore full readiness");
   std::cout << "ok: infer-topology-llama-gateway-observed-health\n";
+}
+
+void PhysicalGpuGroupsMergeSharedDevices() {
+  using naim::infer::replica_support::CountReplicaGpuGroups;
+  naim::infer::replica_support::ReplicaHealthSnapshot health;
+  health.gpu_devices = {{"a", {"gpu0"}}, {"b", {"gpu1", "gpu2"}},
+                        {"c", {"gpu0", "gpu1"}}, {"d", {"gpu3"}}};
+
+  Expect(CountReplicaGpuGroups(health, {"a", "b", "d"}) == 3,
+         "disjoint devices form independent groups");
+  Expect(CountReplicaGpuGroups(health, {"a", "b", "c", "d"}) == 2,
+         "an overlapping replica joins the groups that use both of its devices");
+  Expect(CountReplicaGpuGroups(health, {"d", "b", "a", "c"}) == 2,
+         "device grouping is independent of route order");
+  Expect(CountReplicaGpuGroups(health, {"a", "c"}) == 1,
+         "replicas on the same physical GPU share one group");
+  Expect(CountReplicaGpuGroups(health, {"a", "d", "unknown"}) == 1,
+         "an unknown device can overlap all ready groups");
+  Expect(CountReplicaGpuGroups(health, {}) == 1,
+         "no candidates use the conservative default");
 }
 
 void LlamaGatewayLoadsOnlyFreshMatchingHealth() {
@@ -299,12 +323,343 @@ void VllmPrefixCachingCanBeDisabled() {
   std::cout << "ok: infer-vllm-prefix-caching-disabled\n";
 }
 
+void UserKvSlotFeedback() {
+  const std::string key(64, '1');
+  naim::infer::UserKvSlots pool(1, key);
+  const auto request = [&](char who) {
+    const std::string scope(64, who);
+    return nlohmann::ordered_json{
+        {"__naim_kv_scope", scope},
+        {"__naim_kv_proof", naim::ComputeHmacSha256Hex(key, scope)},
+        {"messages", nlohmann::ordered_json::array(
+            {{{"role", "user"}, {"content", "verified private request"}}})}};
+  };
+  const auto probe = [&](const nlohmann::ordered_json& chat) {
+    return nlohmann::ordered_json{
+        {"__naim_kv_scope", chat.at("__naim_kv_scope")},
+        {"__naim_kv_proof", chat.at("__naim_kv_proof")},
+        {"prefixes", naim::infer::ReplicaAffinityRouter{}.PrefixHashes(chat.dump())}};
+  };
+  auto alpha = request('a');
+  auto beta = request('b');
+  const auto alpha_probe = probe(alpha);
+  auto beta_probe = probe(beta);
+  Expect(pool.Query(alpha_probe)->at("warm_prefix_count") == 0,
+         "an unused slot has no confirmed prefix");
+  pool.Acquire(alpha)->Commit(20);
+  auto warm = pool.Query(alpha_probe);
+  Expect(warm && warm->at("free_slots") == 1 && warm->at("warm_prefix_count") == 1 &&
+             warm->at("previous_prompt_tokens") == 20,
+         "the completed engine response confirms an owner slot");
+  Expect(pool.Query(beta_probe)->at("warm_prefix_count") == 0,
+         "another verified owner cannot see the warm slot");
+  beta_probe["prefixes"] = alpha_probe.at("prefixes");
+  Expect(pool.Query(beta_probe)->at("warm_prefix_count") == 0,
+         "another owner cannot see a cached prefix by guessing its hash");
+  auto false_proof = alpha_probe;
+  false_proof["__naim_kv_proof"] = beta_probe.at("__naim_kv_proof");
+  Expect(!pool.Query(false_proof), "reject an invalid owner proof");
+  auto next = request('a');
+  {
+    auto cancelled = pool.Acquire(next);
+    auto busy = pool.Query(alpha_probe);
+    Expect(busy && busy->at("free_slots") == 0 && busy->at("warm_prefix_count") == 0 &&
+               busy->at("busy_prefix_count") == 1,
+           "an active slot is a possible future match only");
+  }
+  Expect(pool.Query(alpha_probe)->at("warm_prefix_count") == 0,
+         "a failed response invalidates the slot checkpoint");
+  alpha = request('a');
+  pool.Acquire(alpha)->Commit(20);
+  pool.Acquire(beta)->Commit(20);
+  Expect(pool.Query(alpha_probe)->at("warm_prefix_count") == 0,
+         "an evicted slot cannot be selected by a stale owner hint");
+}
+
+void UserKvIsolation() {
+  naim::DesiredState state;
+  state.protected_plane = true;
+  state.inference.runtime_engine = "llama.cpp";
+  state.inference.enable_prefix_caching = true;
+  auto& infer = state.instances.emplace_back();
+  infer.role = naim::InstanceRole::Infer;
+  Expect(naim::SetPlaneRuntimeToken(&state, "fixture"), "install Infer KV key");
+  const auto key = infer.environment.at("NAIM_INFER_KV_KEY");
+  Expect(key == naim::ComputeHmacSha256Hex("fixture", "naim-infer-kv-v1") &&
+             !infer.environment.contains("NAIM_PLANE_RUNTIME_TOKEN"),
+         "Infer receives only a derived key");
+  naim::RemovePlaneRuntimeToken(&state);
+  Expect(!infer.environment.contains("NAIM_INFER_KV_KEY"), "strip key from state");
+
+  naim::infer::UserKvSlots pool(2, key);
+  auto acquire = [&](char who, bool expected, int slot, bool verified = true,
+                     std::string topic = {}) {
+    const std::string scope(64, who);
+    nlohmann::ordered_json payload{
+        {"id_slot", 99}, {"cache_prompt", true}, {"n_cache_reuse", 32},
+        {"__naim_kv_scope", scope},
+        {"__naim_kv_proof", verified ? naim::ComputeHmacSha256Hex(key, scope) : "invalid"}};
+    if (!topic.empty()) {
+      payload["messages"] = nlohmann::ordered_json::array(
+          {{{"role", "system"}, {"content", "common"}},
+           {{"role", "user"}, {"content", topic}}});
+    }
+    auto lease = pool.Acquire(payload);
+    Expect(payload.at("cache_prompt") == expected && payload.at("id_slot") == slot &&
+               payload.at("n_cache_reuse") == 0 && !payload.contains("__naim_kv_scope") &&
+               !payload.contains("__naim_kv_proof"),
+           "scope validation, slot assignment and private field removal");
+    return lease;
+  };
+  {
+    auto first = acquire('a', false, 0);
+    auto second = acquire('b', false, 1);
+    first->Commit();
+    second->Commit();
+  }
+  acquire('a', true, 0)->Commit();
+  acquire('b', true, 1)->Commit();
+  acquire('a', true, 0);  // Cancelled stream, no commit.
+  acquire('a', false, 0)->Commit();
+  acquire('c', false, 1)->Commit();
+  acquire('c', false, 0, false)->Commit();
+  nlohmann::ordered_json anonymous = {{"cache_prompt", true}};
+  pool.Acquire(anonymous)->Commit();
+  Expect(anonymous.at("cache_prompt") == false, "anonymous requests cannot reuse KV");
+  {
+    auto first = acquire('a', false, 0, true, "one");
+    auto second = acquire('a', false, 1, true, "two");
+    first->Commit();
+    second->Commit();
+  }
+  acquire('a', true, 0, true, "three")->Commit();  // Equal prefixes, most recent.
+  acquire('a', true, 1, true, "two")->Commit();    // Older, longer match.
+  acquire('a', true, 1, true, "two")->Commit();    // Do not rotate on a hit.
+  acquire('b', false, 0, true, "two")->Commit();   // Different owner, cold.
+  acquire('a', true, 1, true, "two")->Commit();
+  const std::string owner(64, 'a');
+  nlohmann::ordered_json background{
+      {"__naim_kv_scope", owner},
+      {"__naim_kv_proof", naim::ComputeHmacSha256Hex(key, owner)},
+      {"messages", nlohmann::ordered_json::array(
+                       {{{"role", "system"}, {"content", "different"}}})}};
+  pool.Acquire(background)->Commit();
+  Expect(background.at("id_slot") == 0 && !background.at("cache_prompt").get<bool>(),
+         "a disjoint request uses the oldest slot without cross-user reuse");
+  acquire('a', true, 1, true, "two")->Commit();
+  {
+    naim::infer::UserKvSlots replicas(3, key);
+    auto request = [&](char who, const char* text) {
+      const std::string scope(64, who);
+      return nlohmann::ordered_json{
+          {"__naim_kv_scope", scope},
+          {"__naim_kv_proof", naim::ComputeHmacSha256Hex(key, scope)},
+          {"messages", nlohmann::ordered_json::array(
+                           {{{"role", "system"}, {"content", text}}})}};
+    };
+    auto original = request('a', "conversation");
+    replicas.Acquire(original)->Commit();
+    auto one = request('b', "concurrent");
+    auto two = one;
+    {
+      auto first = replicas.Acquire(one);
+      auto second = replicas.Acquire(two);
+      first->Commit();
+      second->Commit();
+    }
+    auto incoming = request('c', "concurrent");
+    replicas.Acquire(incoming)->Commit();
+    Expect(incoming.at("id_slot") == two.at("id_slot") &&
+               !incoming.at("cache_prompt").get<bool>(),
+           "evict the older duplicate without reusing another principal's KV");
+    auto again = request('a', "conversation");
+    replicas.Acquire(again)->Commit();
+    Expect(again.at("id_slot") == original.at("id_slot") &&
+               again.at("cache_prompt").get<bool>(),
+           "a concurrent scan preserves the distinct older conversation");
+  }
+  naim::infer::RuntimeConfig config;
+  config.protected_plane = true;
+  config.enable_prefix_caching = true;
+  const auto args = naim::infer::LlamaPromptCachePolicy{}.LaunchArgs(config);
+  const auto step = std::find(args.begin(), args.end(), "--checkpoint-min-step");
+  Expect(step != args.end() && step + 1 != args.end() && *(step + 1) == "16",
+         "support intermediate user context checkpoints");
+  for (const auto* flag : {"--no-kv-unified", "--no-cache-prompt", "--no-cache-idle-slots"}) {
+    Expect(std::find(args.begin(), args.end(), flag) != args.end(), "no shared KV");
+  }
+}
+
+void UserKvDuplicatePressure() {
+  const auto key = naim::ComputeHmacSha256Hex("fixture", "naim-infer-kv-v1");
+  const auto request = [&](char who, const char* text) {
+    const std::string scope(64, who);
+    return nlohmann::ordered_json{
+        {"__naim_kv_scope", scope},
+        {"__naim_kv_proof", naim::ComputeHmacSha256Hex(key, scope)},
+        {"messages", nlohmann::ordered_json::array(
+                         {{{"role", "system"}, {"content", text}}})}};
+  };
+  {
+    naim::infer::UserKvSlots pool(3, key);
+    auto first = request('a', "conversation");
+    pool.Acquire(first)->Commit();
+    auto again = request('a', "conversation");
+    pool.Acquire(again)->Commit();
+    for (int i = 0; i < 7; ++i) {
+      auto scan = request('b', std::to_string(i).c_str());
+      pool.Acquire(scan)->Commit();
+      Expect(scan.at("cache_prompt") == false || scan.at("id_slot") != first.at("id_slot"),
+             "a different principal cannot inherit a protected conversation");
+      Expect((scan.at("id_slot") == first.at("id_slot")) == (i == 6),
+             "a reused slot survives a short scan and then expires");
+    }
+  }
+  {
+    naim::infer::UserKvSlots pool(6, key);
+    for (int i = 0; i < 4; ++i) {
+      for (int j = 0; j < 2; ++j) {
+        auto old = request('a', std::to_string(i).c_str());
+        pool.Acquire(old)->Commit();
+      }
+    }
+    std::vector<std::size_t> assigned;
+    for (int i = 0; i < 4; ++i) {
+      auto next = request('b', std::to_string(i).c_str());
+      pool.Acquire(next)->Commit();
+      assigned.push_back(next.at("id_slot").get<std::size_t>());
+      Expect(next.at("cache_prompt") == false,
+             "another owner cannot reuse a displaced slot");
+    }
+    for (int i = 0; i < 4; ++i) {
+      auto repeat = request('b', std::to_string(i).c_str());
+      pool.Acquire(repeat)->Commit();
+      Expect(repeat.at("id_slot") == assigned[i] && repeat.at("cache_prompt") == true,
+             "second chances leave space for the next burst");
+    }
+  }
+  const auto fill = [&](naim::infer::UserKvSlots& pool, int count) {
+    std::vector<std::unique_ptr<naim::infer::UserKvSlots::Lease>> leases;
+    auto first = request('b', "concurrent copies");
+    for (int i = 0; i < count; ++i) {
+      auto duplicate = request('b', "concurrent copies");
+      leases.push_back(pool.Acquire(duplicate));
+      if (i == 0) first = std::move(duplicate);
+    }
+    // Complete from oldest lease to newest, with one distinct age per slot.
+    for (auto& lease : leases) {
+      lease->Commit();
+      lease.reset();
+    }
+    return first.at("id_slot").get<std::size_t>();
+  };
+
+  for (const int slots : {8, 12}) {
+    naim::infer::UserKvSlots pool(slots, key);
+    auto distinct = request('a', "keep this older prompt");
+    pool.Acquire(distinct)->Commit();
+    auto other = request('b', "same owner, different prompt");
+    pool.Acquire(other)->Commit();
+    const auto oldest_copy = fill(pool, slots - 2);
+
+    auto incoming = request('c', "concurrent copies");
+    pool.Acquire(incoming)->Commit();
+    Expect(incoming.at("id_slot") == oldest_copy &&
+               incoming.at("cache_prompt") == false,
+           "pressure evicts the oldest duplicate within its scope");
+    auto distinct_again = request('a', "keep this older prompt");
+    pool.Acquire(distinct_again)->Commit();
+    auto other_again = request('b', "same owner, different prompt");
+    pool.Acquire(other_again)->Commit();
+    Expect(distinct_again.at("id_slot") == distinct.at("id_slot") &&
+               distinct_again.at("cache_prompt") == true &&
+               other_again.at("id_slot") == other.at("id_slot") &&
+               other_again.at("cache_prompt") == true,
+           "unrelated and same-owner distinct prefixes survive duplicate pressure");
+  }
+
+  naim::infer::UserKvSlots pool(3, key);
+  auto oldest = request('a', "oldest distinct prompt");
+  pool.Acquire(oldest)->Commit();
+  const auto older_copy = fill(pool, 2);
+  auto continuation = request('b', "concurrent copies");
+  continuation["messages"].push_back({{"role", "user"}, {"content", "new turn"}});
+  pool.Acquire(continuation)->Commit();
+  Expect(continuation.at("id_slot") != older_copy &&
+             continuation.at("cache_prompt") == true,
+         "the newest equal hit is selected for continuation");
+  auto incoming = request('c', "needs a slot");
+  pool.Acquire(incoming)->Commit();
+  Expect(incoming.at("id_slot") == oldest.at("id_slot") &&
+             incoming.at("cache_prompt") == false,
+         "a surviving copy no longer has an artificially old age");
+}
+
+void UserKvLongPrefixRouting() {
+  const auto key = naim::ComputeHmacSha256Hex("fixture", "naim-infer-kv-v1");
+  const std::string scope(64, 'a');
+  const auto proof = naim::ComputeHmacSha256Hex(key, scope);
+  naim::infer::UserKvSlots pool(2, key);
+  auto history = nlohmann::ordered_json::array();
+  for (std::size_t i = 0; i < 1100; ++i) {
+    history.push_back({{"role", i % 2 == 0 ? "user" : "assistant"},
+                       {"content", "Earlier message " + std::to_string(i)}});
+  }
+  const auto request = [&](const char* topic, std::size_t turns) {
+    auto messages = history;
+    messages.push_back({{"role", "user"}, {"content", topic}});
+    for (std::size_t i = 0; i < turns; ++i) {
+      messages.push_back({{"role", "assistant"},
+                          {"content", "Continuation " + std::to_string(i)}});
+    }
+    return nlohmann::ordered_json{
+        {"messages", std::move(messages)},
+        {"__naim_kv_scope", scope},
+        {"__naim_kv_proof", proof},
+    };
+  };
+  auto older = request("first topic", 12);
+  auto newer = request("second topic", 15);
+  auto first = pool.Acquire(older);
+  auto second = pool.Acquire(newer);
+  Expect(older.at("id_slot") == 0 && newer.at("id_slot") == 1,
+         "two concurrent conversations use separate slots");
+  first->Commit();
+  first.reset();
+  second->Commit();
+  second.reset();
+
+  auto continuing = request("first topic", 8);
+  auto continuation = pool.Acquire(continuing);
+  Expect(continuing.at("cache_prompt") == true && continuing.at("id_slot") == 0,
+         "a shared prefix beyond 1024 points beats a newer unrelated slot");
+  continuation->Commit();
+  continuation.reset();
+
+  auto extending = request("second topic", 16);
+  auto extension = pool.Acquire(extending);
+  Expect(extending.at("cache_prompt") == true && extending.at("id_slot") == 1,
+         "a long prefix still matches after appending a turn");
+  extension->Commit();
+}
+
 void LlamaPromptCacheFollowsPrefixCaching() {
   naim::infer::RuntimeConfig config;
   config.runtime_engine = "llama.cpp";
-  nlohmann::json payload = {{"cache_prompt", true}};
-  Expect(naim::infer::LlamaPromptCachePolicy{}.LaunchArgs(config).empty(),
-         "llama.cpp keeps its prompt cache by default");
+  nlohmann::ordered_json payload = {{"cache_prompt", true}};
+  config.max_num_seqs = 1;
+  const std::vector<std::string> single{
+      "--cache-prompt", "--cache-reuse", "0", "--no-cache-idle-slots"};
+  Expect(naim::infer::LlamaPromptCachePolicy{}.LaunchArgs(config) == single,
+         "keep the exact prefix in the single slot");
+  config.max_num_seqs = 2;
+  const std::vector<std::string> multi{"--cache-prompt", "--cache-reuse", "0"};
+  Expect(naim::infer::LlamaPromptCachePolicy{}.LaunchArgs(config) == multi,
+         "keep server idle-slot management with parallel sequences");
+  payload["cache_prompt"] = false;
+  naim::infer::LlamaPromptCachePolicy{}.ApplyToRequest(config, &payload);
+  Expect(payload.at("cache_prompt") == false, "respect per-request cache opt-out");
+  payload["cache_prompt"] = true;
   naim::infer::LlamaPromptCachePolicy{}.ApplyToRequest(config, &payload);
   Expect(payload.at("cache_prompt") == true,
          "a plane with prefix caching keeps the cache choice of the request");
@@ -318,7 +673,7 @@ void LlamaPromptCacheFollowsPrefixCaching() {
          "a request must not turn the prompt cache on again");
 
   config.runtime_engine = "vllm";
-  nlohmann::json vllm_payload = nlohmann::json::object();
+  nlohmann::ordered_json vllm_payload = nlohmann::ordered_json::object();
   naim::infer::LlamaPromptCachePolicy{}.ApplyToRequest(config, &vllm_payload);
   Expect(!vllm_payload.contains("cache_prompt"),
          "vLLM requests get no llama.cpp field");
@@ -388,10 +743,15 @@ int infer_readiness_policy_tests() {
   LlamaReplicaTopologyFollowsLocalInference();
   LlamaGatewayTopologyUsesObservedHealth();
   LlamaGatewayLoadsOnlyFreshMatchingHealth();
+  PhysicalGpuGroupsMergeSharedDevices();
   LocalRuntimeRequiresReplicaTopologyByDefault();
   VllmMpRuntimeDoesNotRequireNaimReplicaTopology();
   VllmLaunchArgumentsAreUnique();
   VllmPrefixCachingCanBeDisabled();
+  UserKvIsolation();
+  UserKvSlotFeedback();
+  UserKvDuplicatePressure();
+  UserKvLongPrefixRouting();
   LlamaPromptCacheFollowsPrefixCaching();
   VllmTurboQuantModeFollowsKvCacheDtype();
   VllmRuntimeHookPathIsAlwaysPrepended();

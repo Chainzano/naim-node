@@ -1,7 +1,9 @@
 #include "naim/runtime/infer/http/local_http_server.h"
 #include "naim/runtime/infer/runtime/infer_control_support.h"
 #include "naim/runtime/infer/runtime/infer_runtime_support.h"
+#include "naim/runtime/infer/runtime/llama_prompt_cache_policy.h"
 #include "naim/runtime/infer/runtime/replica_affinity_router.h"
+#include "naim/security/crypto_utils.h"
 
 #include <arpa/inet.h>
 #include <poll.h>
@@ -17,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -111,6 +114,9 @@ std::string ReadRequest(int fd) {
     if (headers_end == std::string::npos) continue;
     const auto parsed = naim::infer::runtime_support::ParseHttpRequest(text);
     const auto length = parsed.headers.find("content-length");
+    if (parsed.method == "GET" && parsed.path == "/props" &&
+        length == parsed.headers.end() && text.size() == headers_end + 4)
+      return text;
     Check(length != parsed.headers.end(), "forwarded request needs Content-Length");
     const auto expected = headers_end + 4 + std::stoul(length->second);
     if (text.size() >= expected) {
@@ -133,6 +139,244 @@ std::string ReadResponse(int fd) {
     text.append(buffer.data(), static_cast<std::size_t>(count));
   }
   throw std::runtime_error("mock response exceeded size limit");
+}
+
+void TestNativeTokenCount() {
+  using namespace naim::infer::runtime_support;
+  const Socket listener(CreateListenSocket("127.0.0.1", 0));
+  sockaddr_in address{};
+  socklen_t size = sizeof(address);
+  Check(getsockname(listener.get(), reinterpret_cast<sockaddr*>(&address), &size) == 0,
+        "tokenizer address unavailable");
+  int pair[2];
+  Check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "socketpair failed");
+  const Socket client(pair[0]), proxy(pair[1]);
+  const std::string body =
+      R"({"messages":[{"role":"user","content":"test"}],"chat_template_kwargs":{"enable_thinking":false}})";
+  auto upstream = std::async(std::launch::async, [&] {
+    for (int step = 0; step < 2; ++step) {
+      WaitReadable(listener.get(), Clock::now() + std::chrono::seconds(3));
+      const Socket peer(accept(listener.get(), nullptr, nullptr));
+      const auto request = ParseHttpRequest(ReadRequest(peer.get()));
+      if (step == 0) {
+        Check(request.path == "/v1/chat/completions/input_tokens" &&
+                  nlohmann::json::parse(request.body) == nlohmann::json::parse(body),
+              "native counter must receive the full template input");
+      } else {
+        Check(request.path == "/props", "check engine context after counting");
+      }
+      const std::string result = step == 0 ? R"({"input_tokens":37})"
+          : R"({"default_generation_settings":{"n_ctx":8192}})";
+      SendAll(peer.get(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+          std::to_string(result.size()) + "\r\nConnection: close\r\n\r\n" + result);
+    }
+  });
+  std::atomic<bool> fallback{false};
+  const auto response = MeasureLlamaChatTokens(
+      {"POST", "/tokenize", {}, body}, {"127.0.0.1", ntohs(address.sin_port)},
+      proxy.get(), fallback);
+  upstream.get();
+  Check(response && response->status_code == 200 && !fallback.load() &&
+            nlohmann::json::parse(response->body) ==
+                nlohmann::json({{"count", 37}, {"max_model_len", 8192}}),
+        "native worker token measurement failed");
+}
+
+void TestWorkerGpuProbeBoundary() {
+  using naim::infer::runtime_support::ProxyHttpRequest;
+  naim::infer::RuntimeConfig config;
+  const auto probe = [&](const std::string& method) {
+    int pair[2];
+    Check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "test socketpair failed");
+    const Socket proxy(pair[0]);
+    const Socket consumer(pair[1]);
+    const auto request = method + " /__naim/internal/gpu_devices HTTP/1.1\r\n"
+        "Host: infer.test\r\nConnection: close\r\n\r\n";
+    bool started = false;
+    const bool handled = ProxyHttpRequest(
+        config, proxy.get(), request, naim::infer::UpstreamTarget{"127.0.0.1", 0},
+        nullptr, &started);
+    Check(handled && started, "topology lookup must not reach the model endpoint");
+    shutdown(proxy.get(), SHUT_WR);
+    return ReadResponse(consumer.get());
+  };
+  Check(probe("GET").starts_with("HTTP/1.1 404"), "unknown worker topology is optional");
+  config.gpu_device_ids = {std::string(64, 'a'), std::string(64, 'b')};
+  const auto answer = probe("GET");
+  const auto payload = answer.find("\r\n\r\n");
+  Check(answer.starts_with("HTTP/1.1 200") && payload != std::string::npos,
+        "worker reports known GPU devices");
+  Check(json::parse(answer.substr(payload + 4)) == json{{"devices", config.gpu_device_ids}},
+        "GPU topology lookup returns only device equality identifiers");
+  Check(probe("POST").starts_with("HTTP/1.1 404"), "topology lookup is read only");
+  config.replica_upstreams.push_back("http://127.0.0.1:0");
+  Check(probe("GET").starts_with("HTTP/1.1 404"), "gateway must block the GPU probe route");
+}
+
+void TestWorkerKvProbeBoundary() {
+  using naim::infer::runtime_support::ProxyHttpRequest;
+  naim::infer::RuntimeConfig config;
+  config.runtime_engine = "llama.cpp";
+  config.enable_prefix_caching = true;
+  config.protected_plane = true;
+  const std::string key(64, '1');
+  config.user_kv_slots = std::make_shared<naim::infer::UserKvSlots>(1, key);
+  const std::string owner(64, 'a');
+  const auto proof = naim::ComputeHmacSha256Hex(key, owner);
+  nlohmann::ordered_json chat{
+      {"__naim_kv_scope", owner}, {"__naim_kv_proof", proof},
+      {"messages", nlohmann::ordered_json::array(
+          {{{"role", "user"}, {"content", "private fixture"}}})}};
+  const auto points = naim::infer::ReplicaAffinityRouter{}.PrefixHashes(chat.dump());
+  config.user_kv_slots->Acquire(chat)->Commit(12);
+  json query{{"__naim_kv_scope", owner}, {"__naim_kv_proof", proof},
+             {"prefixes", points}};
+  const auto probe = [&] {
+    int pair[2];
+    Check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "test socketpair failed");
+    const Socket proxy(pair[0]);
+    const Socket consumer(pair[1]);
+    const auto body = query.dump();
+    const auto request = "POST /__naim/internal/kv_slots HTTP/1.1\r\n"
+        "Host: infer.test\r\nConnection: close\r\nContent-Length: " +
+        std::to_string(body.size()) + "\r\n\r\n" + body;
+    bool started = false;
+    const bool handled = ProxyHttpRequest(
+        config, proxy.get(), request, naim::infer::UpstreamTarget{"127.0.0.1", 0},
+        nullptr, &started);
+    Check(handled && started, "internal probe must not reach the model endpoint");
+    shutdown(proxy.get(), SHUT_WR);
+    return ReadResponse(consumer.get());
+  };
+  const auto answer = probe();
+  Check(answer.starts_with("HTTP/1.1 200"), "signed worker probe succeeds");
+  const auto end = answer.find("\r\n\r\n");
+  Check(end != std::string::npos, "response headers missing");
+  const auto snapshot = json::parse(answer.substr(end + 4));
+  Check(snapshot == json{{"free_slots", 1}, {"warm_prefix_count", 1},
+                         {"busy_prefix_count", 0}, {"previous_prompt_tokens", 12}},
+        "probe returns only availability and prefix counts");
+  query["__naim_kv_proof"] = std::string(64, '0');
+  Check(probe().starts_with("HTTP/1.1 403"), "invalid proof must fail at the worker");
+  query["__naim_kv_proof"] = proof;
+  config.user_kv_slots.reset();
+  config.replica_upstreams.push_back("http://127.0.0.1:0");
+  Check(probe().starts_with("HTTP/1.1 404"), "gateway must block the probe route");
+}
+
+void TestProtectedWorkerDiagnostics() {
+  using naim::infer::runtime_support::ProxyHttpRequest;
+  naim::infer::RuntimeConfig config;
+  config.runtime_engine = "llama.cpp";
+  config.protected_plane = true;
+  for (const bool cache : {false, true}) {
+    config.enable_prefix_caching = cache;
+    if (cache) {
+      config.user_kv_slots = std::make_shared<naim::infer::UserKvSlots>(1, std::string(64, '1'));
+    }
+    for (const std::string method : {"GET", "HEAD"}) {
+      for (const std::string path : {"/slots", "/slots?fail_on_no_slot=1", "/metrics"}) {
+        int pair[2];
+        Check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "test socketpair failed");
+        const Socket proxy(pair[0]);
+        const Socket consumer(pair[1]);
+        const auto request = method + " " + path +
+            " HTTP/1.1\r\nHost: infer.test\r\nConnection: close\r\n\r\n";
+        bool started = false;
+        const bool handled = ProxyHttpRequest(
+            config, proxy.get(), request, naim::infer::UpstreamTarget{"127.0.0.1", 0},
+            nullptr, &started);
+        Check(handled && started, "protected diagnostics must not reach llama-server");
+        shutdown(proxy.get(), SHUT_WR);
+        Check(ReadResponse(consumer.get()).starts_with("HTTP/1.1 403"),
+              "protected diagnostics must not disclose slot data");
+      }
+    }
+  }
+}
+
+void TestDisconnectCancelsKvWait() {
+  using namespace std::chrono_literals;
+  using naim::infer::runtime_support::ProxyHttpRequest;
+  naim::infer::RuntimeConfig config;
+  config.runtime_engine = "llama.cpp";
+  config.protected_plane = true;
+  config.enable_prefix_caching = true;
+  config.user_kv_slots = std::make_shared<naim::infer::UserKvSlots>(1, std::string(64, '1'));
+  nlohmann::ordered_json busy_payload = nlohmann::ordered_json::object();
+  auto busy_slot = config.user_kv_slots->Acquire(busy_payload);
+  int pair[2];
+  Check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "test socketpair failed");
+  const Socket proxy(pair[0]);
+  const Socket consumer(pair[1]);
+  const std::string body = R"({"messages":[{"role":"user","content":"wait"}]})";
+  const auto request = "POST /v1/chat/completions HTTP/1.1\r\nHost: infer.test\r\n"
+      "Connection: close\r\nContent-Length: " + std::to_string(body.size()) +
+      "\r\n\r\n" + body;
+  std::promise<void> entered;
+  auto started = entered.get_future();
+  auto result = std::async(std::launch::async, [&] {
+    entered.set_value();
+    bool response_started = false;
+    const bool forwarded = ProxyHttpRequest(
+        config, proxy.get(), request, naim::infer::UpstreamTarget{"127.0.0.1", 0},
+        nullptr, &response_started);
+    return !forwarded && !response_started;
+  });
+  started.wait();
+  const bool waited = result.wait_for(50ms) == std::future_status::timeout;
+  shutdown(consumer.get(), SHUT_RDWR);
+  const bool canceled = result.wait_for(500ms) == std::future_status::ready;
+  busy_slot.reset();
+  Check(waited && canceled && result.get(),
+        "a disconnected caller must leave the KV wait before a slot frees");
+}
+
+void TestWorkerStopDrainsProxy(const std::filesystem::path&) {
+  using namespace std::chrono_literals;
+  using naim::infer::runtime_support::CreateListenSocket;
+  const auto local_address = [](const Socket& listener) {
+    sockaddr_in address{};
+    socklen_t size = sizeof(address);
+    Check(getsockname(listener.get(), reinterpret_cast<sockaddr*>(&address), &size) == 0,
+          "failed to get a loopback listener address");
+    return address;
+  };
+  const Socket upstream(CreateListenSocket("127.0.0.1", 0));
+  const auto upstream_port = ntohs(local_address(upstream).sin_port);
+  const auto proxy_address = [&] {
+    const Socket probe(CreateListenSocket("127.0.0.1", 0));
+    return local_address(probe);
+  }();
+  naim::infer::RuntimeConfig config;
+  config.runtime_engine = "llama.cpp";
+  config.protected_plane = true;
+  config.enable_prefix_caching = true;
+  config.user_kv_slots = std::make_shared<naim::infer::UserKvSlots>(1, std::string(64, '1'));
+  const naim::infer::InferSignalService signals;
+  naim::infer::LocalHttpServer server(
+      "127.0.0.1", ntohs(proxy_address.sin_port), "test-worker", config, nullptr,
+      signals, false, naim::infer::UpstreamTarget{"127.0.0.1", upstream_port});
+  server.Start();
+
+  const Socket client(socket(AF_INET, SOCK_STREAM, 0));
+  Check(connect(client.get(), reinterpret_cast<const sockaddr*>(&proxy_address),
+                sizeof(proxy_address)) == 0, "failed to connect to the test worker");
+  const std::string body = R"({"messages":[{"role":"user","content":"wait"}]})";
+  SendAll(client.get(), "POST /v1/chat/completions HTTP/1.1\r\nHost: infer.test\r\n"
+      "Connection: close\r\nContent-Length: " + std::to_string(body.size()) +
+      "\r\n\r\n" + body);
+  WaitReadable(upstream.get(), Clock::now() + 2s);
+  const Socket peer(accept(upstream.get(), nullptr, nullptr));
+  ReadRequest(peer.get());
+
+  // The fake model stays silent. Stop must close the client, finish the
+  // handler, close the upstream connection, and return the worker slot.
+  server.Stop();
+  Check(ReadResponse(peer.get()).empty(), "worker stop must close its upstream request");
+  nlohmann::ordered_json next = nlohmann::ordered_json::object();
+  Check(config.user_kv_slots->Acquire(next) != nullptr,
+        "worker stop must return the lease to its KV slot pool");
 }
 
 // With llama_isolated, the plane is llama.cpp without the prompt cache: the
@@ -542,9 +786,19 @@ bool RunBoundedCase(bool thinking, bool stream, int token_count = 0) {
 
 int main() {
   try {
+    TestNativeTokenCount();
+    TestWorkerGpuProbeBoundary();
+    std::cout << "PASS infer-worker-gpu-probe-boundary" << std::endl;
+    TestWorkerKvProbeBoundary();
+    std::cout << "PASS infer-worker-kv-probe-boundary" << std::endl;
+    TestProtectedWorkerDiagnostics();
+    std::cout << "PASS infer-protected-worker-diagnostics" << std::endl;
+    TestDisconnectCancelsKvWait();
+    std::cout << "PASS infer-proxy-disconnect-cancels-kv-wait" << std::endl;
     TestLocalHttpFailureResponse();
     std::cout << "PASS infer-local-http-failure-response" << std::endl;
-    bool passed = true;
+    bool passed = RunForkedCase("worker shutdown", TestWorkerStopDrainsProxy);
+    std::cout << (passed ? "PASS" : "FAIL") << " infer-worker-stop-drains-proxy" << std::endl;
     for (const bool stream : {false, true}) {
       for (const bool thinking : {false, true}) {
         const bool ok = RunBoundedCase(thinking, stream);

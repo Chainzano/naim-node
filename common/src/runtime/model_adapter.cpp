@@ -1,3 +1,4 @@
+#include "naim/runtime/draft_policy.h"
 #include "naim/runtime/model_adapter.h"
 
 #include <algorithm>
@@ -279,6 +280,9 @@ ModelFamily ModelAdapter::DetectFamily(const ModelIdentity& identity) {
            ContainsCaseInsensitive(identity.cached_runtime_model_path, needle) ||
            ContainsCaseInsensitive(identity.runtime_profile, needle);
   };
+  if (looks_like("muse-glimmer") || looks_like("muse_glimmer") || looks_like("museglimmer")) {
+    return ModelFamily::MuseGlimmer;
+  }
   if (looks_like("gemma-4") || looks_like("gemma4")) {
     return ModelFamily::Gemma4;
   }
@@ -290,7 +294,7 @@ ModelFamily ModelAdapter::DetectFamily(const ModelIdentity& identity) {
 
 void ModelAdapter::AdaptInteractionPayload(
     json* payload,
-    const ModelIdentity&,
+    const ModelIdentity& identity,
     const ModelAdapterPolicy& policy) {
   if (payload == nullptr || !payload->is_object()) {
     return;
@@ -300,11 +304,20 @@ void ModelAdapter::AdaptInteractionPayload(
   for (const auto* key : {"chat_template", "reasoning", "reasoning_effort",
                           "thinking", "thinking_enabled", "enable_thinking",
                           "thinking_budget", "reasoning_budget",
-                          "thinking_token_budget",
+                          "thinking_token_budget", "thinking_budget_tokens",
+                          "reasoning_budget_tokens", "reasoning_budget_message",
+                          "reasoning_format", "reasoning_control", "reasoning_strength",
                           "add_generation_prompt", "continue_final_message"}) {
     payload->erase(key);
   }
   (*payload)["chat_template_kwargs"] = {{"enable_thinking", policy.thinking_enabled}};
+  // Muse ignores enable_thinking and defaults to xhigh. It has no off level.
+  // Keep the plane boolean for the server and set the template level explicitly.
+  if (DetectFamily(identity) == ModelFamily::MuseGlimmer) {
+    (*payload)["chat_template_kwargs"]["reasoning_effort"] =
+        policy.thinking_enabled ? "high" : "low";
+    return;
+  }
   // Inkling 2 reads only reasoning_effort ("none" is the lowest level, "high"
   // its default). Do not send it to other models: the Qwen3.8 template rejects
   // values other than xhigh, medium and low when thinking is on.
@@ -322,6 +335,12 @@ void ModelAdapter::AdaptLaunchArgs(
   }
   for (const auto& value : identity.llama_args) {
     args->push_back(value);
+  }
+  if (DetectFamily(identity) == ModelFamily::MuseGlimmer) {
+    if (!HasArgument(*args, "--jinja") && !HasArgument(*args, "--no-jinja")) {
+      args->push_back("--jinja");
+    }
+    return;
   }
   if (LooksLikeQwen4(identity)) {
     AddQwen4LaunchArgs(args);
@@ -356,9 +375,16 @@ void ModelAdapter::AppendSpeculativeLaunchArgs(
   }
   const std::string method = speculative_config.value("method", std::string{});
   const int draft_tokens = speculative_config.value("num_speculative_tokens", 0);
+  if (method == "dflash2") {
+    ValidateDraftConfig(speculative_config);
+    const auto path = "/naim/shared/drafts/" + speculative_config.at("draft_file").get<std::string>();
+    args->insert(args->end(), {"-md", path, "-ngld", "99", "--spec-type", "draft-dflash2",
+                               "--spec-draft-n-max", std::to_string(draft_tokens)});
+    return;
+  }
   if (method != "mtp" || draft_tokens < 1) {
     throw std::invalid_argument(
-        "llama.cpp speculative_config requires method mtp and positive num_speculative_tokens");
+        "llama.cpp speculative_config requires a resolved method and positive num_speculative_tokens");
   }
   args->insert(
       args->end(),
@@ -429,6 +455,7 @@ std::string ModelAdapter::SanitizeVisibleText(
       text = CollapseAssistantTaggedTranscript(text);
       text = StripRepeatedAssistantPrefixes(std::move(text));
       return Trim(text);
+    case ModelFamily::MuseGlimmer:
     case ModelFamily::Generic:
       return text;
   }
@@ -481,6 +508,8 @@ void ModelAdapter::SanitizeChatCompletionPayload(
 
 std::string ToString(ModelFamily family) {
   switch (family) {
+    case ModelFamily::MuseGlimmer:
+      return "muse_glimmer";
     case ModelFamily::Generic:
       return "generic";
     case ModelFamily::QwenLegacyChat:
